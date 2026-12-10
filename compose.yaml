@@ -1,0 +1,42 @@
+services:
+  mysql:
+    image: mysql:8.0
+    environment:
+      MYSQL_DATABASE: campus_trade
+      MYSQL_USER: campus
+      MYSQL_PASSWORD: campus_dev
+      MYSQL_ROOT_PASSWORD: root_dev
+    ports: ["127.0.0.1:${MYSQL_PORT:-3306}:3306"]
+    volumes: ["./infra/mysql:/docker-entrypoint-initdb.d:ro", "mysql-data:/var/lib/mysql"]
+    healthcheck:
+      test: ["CMD-SHELL", "mysql --protocol=tcp -h 127.0.0.1 -ucampus -pcampus_dev campus_trade -e 'SELECT 1' > /dev/null 2>&1"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+  redis:
+    image: redis:7-alpine
+    ports: ["127.0.0.1:${REDIS_PORT:-6379}:6379"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+  pricing:
+    profiles: ["app"]
+    build: ./pricing-service
+    volumes: ["./pricing-service/models:/app/models:ro"]
+  backend:
+    profiles: ["app"]
+    build: ./backend
+    ports: ["127.0.0.1:8080:8080"]
+    environment:
+      DB_URL: jdbc:mysql://mysql:3306/campus_trade?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai
+      REDIS_HOST: redis
+      PRICING_URL: http://pricing:8001
+    depends_on:
+      mysql: {condition: service_healthy}
+      redis: {condition: service_healthy}
+      pricing: {condition: service_started}
+
+volumes:
+  mysql-data: {}

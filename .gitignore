@@ -1,0 +1,13 @@
+backend/target/
+frontend/node_modules/
+frontend/dist/
+**/.venv/
+**/__pycache__/
+*.pyc
+.env
+.env.*
+*.log
+pricing-service/models/
+pricing-service/data/
+.workbuddy-ai/
+/spec.txt

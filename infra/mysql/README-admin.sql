@@ -1,0 +1,2 @@
+-- Promote a registered account to admin for local demonstration:
+-- UPDATE campus_trade.t_user SET role=1 WHERE student_no='your-student-number';
