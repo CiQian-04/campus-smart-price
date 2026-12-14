@@ -21,7 +21,10 @@ public class ConversationController {
     @PostMapping
     public ApiResponse<?> start(@RequestHeader(value=AUTH,required=false) String auth,@RequestBody Start input) {
         long buyer=sessions.require(auth).id();
-        var items=db.queryForList("SELECT seller_id FROM t_item WHERE id=? AND status=1",Long.class,input.itemId);
+        var items=db.queryForList("""
+                SELECT i.seller_id FROM t_item i JOIN t_user u ON u.id=i.seller_id
+                WHERE i.id=? AND i.status=1 AND u.status=0
+                """,Long.class,input.itemId);
         if(items.isEmpty()) throw new ApiException(HttpStatus.NOT_FOUND,"商品不存在或不可见");
         long seller=items.get(0);
         if(buyer==seller) throw new ApiException("不能给自己发送消息");

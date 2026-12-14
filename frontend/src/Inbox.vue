@@ -4,7 +4,7 @@ import {ElMessage} from 'element-plus';
 import api,{data,message} from './api';
 const props=defineProps({me:Object,initialChat:Object});
 const rows=ref([]), active=ref(null), history=ref([]), text=ref('');
-let timer, fetching=false;
+let timer, fetching=false, disposed=false;
 async function load() { rows.value=await data(api.get('/conversations')); }
 async function open(row) {
   if(active.value?.id!==row.id) history.value=[];
@@ -28,9 +28,11 @@ async function send() {
 }
 onMounted(async()=>{
   if(props.initialChat) await select(props.initialChat);
-  await poll();timer=setInterval(poll,4000);
+  if(disposed) return;
+  await poll();
+  if(!disposed) timer=setInterval(poll,4000);
 });
-onUnmounted(()=>clearInterval(timer));
+onUnmounted(()=>{disposed=true;clearInterval(timer);});
 </script>
 <template>
 <section class="panel">

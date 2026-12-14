@@ -8,10 +8,20 @@ spring:
   data.redis:
     host: ${REDIS_HOST:localhost}
     port: ${REDIS_PORT:6379}
+    password: ${REDIS_PASSWORD:}
+    connect-timeout: ${REDIS_CONNECT_TIMEOUT:2s}
+    timeout: ${REDIS_TIMEOUT:2s}
+  servlet.multipart:
+    max-file-size: 5MB
+    max-request-size: 6MB
 mybatis:
   configuration:
     map-underscore-to-camel-case: true
 pricing:
   url: ${PRICING_URL:http://localhost:8001}
+  connect-timeout-ms: ${PRICING_CONNECT_TIMEOUT_MS:250}
+  read-timeout-ms: ${PRICING_READ_TIMEOUT_MS:950}
+orders:
+  timeout-hours: ${ORDER_TIMEOUT_HOURS:24}
 logging:
   pattern.level: "%5p [%X{traceId:-}]"

@@ -1,19 +1,30 @@
 package edu.fit.trade.user;
 
+import com.fasterxml.jackson.annotation.JsonAlias;
 import edu.fit.trade.common.*;
 import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.CacheControl;
+import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.support.GeneratedKeyHolder;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
-import java.time.Duration;
+import org.springframework.web.multipart.MultipartFile;
+import java.sql.Statement;
 import java.util.*;
+import java.util.regex.Pattern;
 
 @RestController
 @RequestMapping("/api/v1")
 public class AuthController {
+    private static final String EMAIL_ATOM = "[A-Za-z0-9!#$%&'*+/=?^_\\x60{|}~-]+";
+    private static final Pattern EMAIL = Pattern.compile(EMAIL_ATOM + "(?:\\." + EMAIL_ATOM
+            + ")*@(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\\.)+[A-Za-z]{2,63}");
+
     private final JdbcTemplate db;
     private final PasswordEncoder encoder;
     private final Sessions sessions;
@@ -24,34 +35,77 @@ public class AuthController {
         this.sessions = sessions;
     }
 
-    record Register(String studentNo,String password,String nickname,String campusEmail) {}
+    record Register(String studentNo,String password,String nickname,@JsonAlias("campusEmail") String email) {}
     record Login(String studentNo,String password) {}
     record Refresh(String refreshToken) {}
-    record Apply(String realName,String cardImage) {}
     record Audit(Integer status,String reason) {}
 
-    @PostMapping("/auth/register")
+    @PostMapping(value="/auth/register", consumes=MediaType.APPLICATION_JSON_VALUE)
     public ApiResponse<?> register(@RequestBody Register r) {
-        if (r.studentNo == null || !r.studentNo.matches("[a-zA-Z0-9_-]{2,20}")
-                || r.password == null || r.password.length()<8 || r.password.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > 72
-                || r.nickname == null || r.nickname.strip().length()<2 || r.nickname.strip().length()>12
-                || r.campusEmail == null || r.campusEmail.length()>64
-                || !r.campusEmail.matches("(?i)^[^@\\s]+@[^@\\s]+\\.edu(?:\\.[a-z]{2,})?$"))
-            throw new ApiException("请检查学号、校园邮箱、昵称以及密码长度");
+        createAccount(r);
+        return ApiResponse.ok(Map.of("registered",true,"verificationSubmitted",false));
+    }
+
+    @PostMapping(value="/auth/register", consumes=MediaType.MULTIPART_FORM_DATA_VALUE)
+    @Transactional
+    public ApiResponse<?> registerWithCard(@RequestPart("account") Register account,
+                                         @RequestParam String realName,
+                                         @RequestPart(value="photo",required=false) MultipartFile photo) {
+        String name = validateRealName(realName);
+        byte[] image = PhotoUpload.jpeg(photo);
+        long userId = createAccount(account);
+        submitVerification(userId,account.studentNo,name,image);
+        return ApiResponse.ok(Map.of("registered",true,"verificationSubmitted",true));
+    }
+
+    private long createAccount(Register r) {
+        if (r.studentNo == null || !r.studentNo.matches("[a-zA-Z0-9_-]{2,20}")) {
+            throw new ApiException("学号须为 2–20 位英文字母、数字、下划线或短横线");
+        }
+        if (r.password == null || r.password.length() < 8
+                || r.password.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > 72) {
+            throw new ApiException("密码至少 8 位，UTF-8 编码最多 72 字节");
+        }
+        String nickname = Objects.toString(r.nickname, "").strip();
+        if (nickname.length() < 2 || nickname.length() > 12) {
+            throw new ApiException("昵称须为 2–12 个字符，首尾空白不计");
+        }
+        String email = Objects.toString(r.email, "").strip();
+        if (email.length() > 64 || !EMAIL.matcher(email).matches()) {
+            throw new ApiException("请输入有效邮箱，例如 name@qq.com、name@163.com 或 name@gmail.com，最多 64 个字符");
+        }
+        String hash = encoder.encode(r.password);
+        var key = new GeneratedKeyHolder();
         try {
-            db.update("INSERT INTO t_user(student_no,password,nickname,campus_email) VALUES(?,?,?,?)",
-                    r.studentNo,encoder.encode(r.password),r.nickname.strip(),r.campusEmail);
-        } catch (DuplicateKeyException e) { throw new ApiException("学号或邮箱已被注册"); }
-        return ApiResponse.ok(Map.of("registered",true));
+            db.update(c -> {
+                var sql = c.prepareStatement(
+                        "INSERT INTO t_user(student_no,password,nickname,campus_email) VALUES(?,?,?,?)",
+                        Statement.RETURN_GENERATED_KEYS);
+                sql.setString(1,r.studentNo);
+                sql.setString(2,hash);
+                sql.setString(3,nickname);
+                sql.setString(4,email);
+                return sql;
+            },key);
+        } catch (DuplicateKeyException e) { throw new ApiException(HttpStatus.CONFLICT,20001,"学号或邮箱已被注册"); }
+        return Objects.requireNonNull(key.getKey()).longValue();
     }
 
     @PostMapping("/auth/login")
     public ApiResponse<?> login(@RequestBody Login r,HttpServletRequest request) {
-        sessions.limit("login",request.getRemoteAddr(),5,Duration.ofMinutes(1));
+        String account=Objects.toString(r.studentNo,"");
+        String identity=account.matches("[a-zA-Z0-9_-]{2,20}") ? account.toLowerCase(Locale.ROOT) : "invalid";
+        String key=request.getRemoteAddr()+":"+identity;
+        sessions.checkLoginFailures(key);
         var rows = db.queryForList("SELECT id,password FROM t_user WHERE student_no=?",r.studentNo);
-        if (rows.isEmpty() || r.password == null || !encoder.matches(r.password,(String)rows.get(0).get("password")))
+        if (rows.isEmpty() || r.password == null || r.password.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > 72
+                || !encoder.matches(r.password,(String)rows.get(0).get("password"))) {
+            sessions.recordLoginFailure(key);
             throw new ApiException(HttpStatus.UNAUTHORIZED,"学号或密码错误");
-        return ApiResponse.ok(sessions.issue(sessions.account(((Number) rows.get(0).get("id")).longValue())));
+        }
+        Sessions.Account user=sessions.account(((Number) rows.get(0).get("id")).longValue());
+        sessions.clearLoginFailures(key);
+        return ApiResponse.ok(sessions.issue(user));
     }
 
     @PostMapping("/auth/refresh")
@@ -66,34 +120,71 @@ public class AuthController {
     @GetMapping({"/auth/me","/users/me"})
     public ApiResponse<?> me(@RequestHeader(value="Authorization",required=false) String auth) {
         return ApiResponse.ok(db.queryForMap("""
-                SELECT id,student_no,nickname,campus_email,auth_status,credit_score,deal_count,role,campus,
+                SELECT id,student_no,nickname,campus_email AS email,campus_email,auth_status,credit_score,deal_count,role,campus,
                 (SELECT reject_reason FROM t_user_auth a WHERE a.user_id=u.id ORDER BY a.id DESC LIMIT 1) reject_reason
                 FROM t_user u WHERE id=?
                 """,sessions.require(auth).id()));
     }
 
-    @PostMapping({"/auth/verification","/users/auth-apply"})
+    @PostMapping(value={"/auth/verification","/users/auth-apply"}, consumes=MediaType.MULTIPART_FORM_DATA_VALUE)
     @Transactional
-    public ApiResponse<?> verify(@RequestHeader(value="Authorization",required=false) String auth,@RequestBody Apply apply) {
+    public ApiResponse<?> verify(@RequestHeader(value="Authorization",required=false) String auth,
+                                 @RequestParam String realName,
+                                 @RequestPart(value="photo",required=false) MultipartFile photo) {
         long id=sessions.require(auth).id();
-        if (apply.realName==null || apply.realName.isBlank() || apply.realName.length()>32
-                || (apply.cardImage!=null && apply.cardImage.length()>255)) throw new ApiException("请填写有效的真实姓名");
+        String name=validateRealName(realName);
+        byte[] image=PhotoUpload.jpeg(photo);
         var user=db.queryForMap("SELECT auth_status,student_no FROM t_user WHERE id=? FOR UPDATE",id);
         if (!Set.of(0,3).contains(((Number)user.get("auth_status")).intValue()))
             throw new ApiException("认证处理中或已通过认证");
-        db.update("INSERT INTO t_user_auth(user_id,real_name,student_no,card_image,status) VALUES(?,?,?,?,0)",
-                id,apply.realName.strip(),user.get("student_no"),Objects.toString(apply.cardImage,""));
-        db.update("UPDATE t_user SET auth_status=1 WHERE id=?",id);
+        submitVerification(id,(String)user.get("student_no"),name,image);
         return ApiResponse.ok(Map.of("status","pending"));
+    }
+
+    private String validateRealName(String realName) {
+        String name=Objects.toString(realName,"").strip();
+        if (name.isEmpty() || name.length()>32) throw new ApiException("请填写 1–32 个字符的学生证姓名");
+        return name;
+    }
+
+    private void submitVerification(long id,String studentNo,String realName,byte[] photo) {
+        var key=new GeneratedKeyHolder();
+        db.update(c -> {
+            var sql=c.prepareStatement(
+                    "INSERT INTO t_user_auth(user_id,real_name,student_no,card_image,status) VALUES(?,?,?,'',0)",
+                    Statement.RETURN_GENERATED_KEYS);
+            sql.setLong(1,id);
+            sql.setString(2,realName);
+            sql.setString(3,studentNo);
+            return sql;
+        },key);
+        db.update("INSERT INTO t_user_auth_photo(application_id,photo) VALUES(?,?)",
+                Objects.requireNonNull(key.getKey()).longValue(),photo);
+        db.update("UPDATE t_user SET auth_status=1 WHERE id=?",id);
     }
 
     @GetMapping({"/auth/admin/verifications","/admin/verifications"})
     public ApiResponse<?> verifications(@RequestHeader(value="Authorization",required=false) String auth) {
         sessions.admin(auth);
         return ApiResponse.ok(db.queryForList("""
-                SELECT a.*,u.nickname FROM t_user_auth a JOIN t_user u ON u.id=a.user_id
+                SELECT a.id,a.user_id,a.real_name,a.student_no,a.status,a.created_at,u.nickname,
+                       EXISTS(SELECT 1 FROM t_user_auth_photo p WHERE p.application_id=a.id) AS has_photo
+                FROM t_user_auth a JOIN t_user u ON u.id=a.user_id
                 WHERE a.status=0 AND u.auth_status=1 ORDER BY a.id
                 """));
+    }
+
+    @GetMapping(value="/admin/verifications/{id}/photo", produces=MediaType.IMAGE_JPEG_VALUE)
+    public ResponseEntity<byte[]> verificationPhoto(@RequestHeader(value="Authorization",required=false) String auth,
+                                                     @PathVariable long id) {
+        sessions.admin(auth);
+        var photos=db.query("""
+                SELECT p.photo FROM t_user_auth_photo p JOIN t_user_auth a ON a.id=p.application_id
+                JOIN t_user u ON u.id=a.user_id WHERE a.id=? AND a.status=0 AND u.auth_status=1
+                """,(rs,index)->rs.getBytes("photo"),id);
+        if (photos.isEmpty()) throw new ApiException(HttpStatus.NOT_FOUND,"没有可查看的待审照片");
+        return ResponseEntity.ok().contentType(MediaType.IMAGE_JPEG).cacheControl(CacheControl.noStore())
+                .header("X-Content-Type-Options","nosniff").body(photos.get(0));
     }
 
     @PostMapping({"/auth/admin/verifications/{id}","/admin/verifications/{id}"})

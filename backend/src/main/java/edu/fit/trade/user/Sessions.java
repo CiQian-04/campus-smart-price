@@ -27,7 +27,8 @@ public class Sessions {
     public Account account(long id) {
         var users = db.query("SELECT id,role,auth_status,session_epoch,status FROM t_user WHERE id=?",
                 (rs,i) -> rs.getInt("status") == 0 ? new Account(rs.getLong(1),rs.getInt(2),rs.getInt(3),rs.getLong(4)) : null, id);
-        if (users.isEmpty() || users.get(0) == null) throw unauthorized("账号已停用");
+        if (users.isEmpty()) throw unauthorized("账号不存在");
+        if (users.get(0) == null) throw new ApiException(HttpStatus.UNAUTHORIZED,20003,"账号已停用");
         return users.get(0);
     }
 
@@ -37,7 +38,7 @@ public class Sessions {
 
     public Account admin(String authorization) {
         Account account = require(authorization);
-        if (account.role != 1) throw new ApiException(HttpStatus.FORBIDDEN, "需要管理员权限");
+        if (account.role != 1) throw new ApiException(HttpStatus.FORBIDDEN,60001,"需要管理员权限");
         return account;
     }
 
@@ -67,6 +68,22 @@ public class Sessions {
         Long n = redis.execute(INCREMENT, List.of("limits:" + scope + ":" + subject), Long.toString(period.toSeconds()));
         if (n != null && n > max) throw new ApiException(HttpStatus.TOO_MANY_REQUESTS, "操作过于频繁，请稍后重试");
     }
+
+    public void checkLoginFailures(String subject) {
+        String failures=redis.opsForValue().get(loginKey(subject));
+        if (failures!=null && Long.parseLong(failures)>=10)
+            throw new ApiException(HttpStatus.TOO_MANY_REQUESTS,"登录失败次数过多，请稍后重试");
+    }
+
+    public void recordLoginFailure(String subject) {
+        redis.execute(INCREMENT,List.of(loginKey(subject)),"60");
+    }
+
+    public void clearLoginFailures(String subject) {
+        redis.delete(loginKey(subject));
+    }
+
+    private String loginKey(String subject) { return "limits:login-failure:"+subject; }
 
     private Account validate(Token token) {
         String[] owner = token.owner.split(":");

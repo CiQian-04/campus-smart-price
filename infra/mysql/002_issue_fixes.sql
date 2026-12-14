@@ -31,7 +31,7 @@ DELIMITER ;
 CALL campus_apply_issue_fixes();
 DROP PROCEDURE campus_apply_issue_fixes;
 
-INSERT IGNORE INTO t_category(id,parent_id,name,level,sort_no) VALUES (5,0,'家具',1,5);
+INSERT IGNORE INTO t_category(id,parent_id,name,level,sort_no) VALUES (5,0,CONVERT(0xE5AEB6E585B7 USING utf8mb4),1,5);
 CREATE TABLE IF NOT EXISTS t_model_version(version VARCHAR(32) PRIMARY KEY,sample_size INT NOT NULL,metrics JSON NOT NULL,
     first_seen DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP);
 CREATE TABLE IF NOT EXISTS t_conversation(

@@ -1,23 +1,29 @@
 package edu.fit.trade.admin;
 
 import edu.fit.trade.common.*;
+import edu.fit.trade.trade.OrderConflicts;
 import edu.fit.trade.user.Sessions;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
+import java.time.LocalDate;
+import java.time.ZoneId;
 import java.util.*;
 
 @RestController
 @RequestMapping("/api/v1")
 public class AdminController {
     private static final String AUTH="Authorization";
+    private static final ZoneId CAMPUS_ZONE=ZoneId.of("Asia/Shanghai");
     private final JdbcTemplate db;
     private final Sessions sessions;
     private final CreditService credit;
+    private final OrderConflicts orderConflicts;
 
-    public AdminController(JdbcTemplate db,Sessions sessions,CreditService credit) {
-        this.db=db; this.sessions=sessions; this.credit=credit;
+    public AdminController(JdbcTemplate db,Sessions sessions,CreditService credit,OrderConflicts orderConflicts) {
+        this.db=db; this.sessions=sessions; this.credit=credit; this.orderConflicts=orderConflicts;
     }
     record Ban(Boolean banned) {}
     record Report(Integer targetType,Long targetId,Integer reasonType,String description) {}
@@ -27,12 +33,31 @@ public class AdminController {
     @GetMapping("/admin/dashboard")
     public ApiResponse<?> dashboard(@RequestHeader(value=AUTH,required=false) String auth) {
         sessions.admin(auth);
+        LocalDate today=LocalDate.now(CAMPUS_ZONE);
+        long dayStart=today.atStartOfDay(CAMPUS_ZONE).toEpochSecond();
+        long nextDayStart=today.plusDays(1).atStartOfDay(CAMPUS_ZONE).toEpochSecond();
+        long dealsToday=db.queryForObject("""
+                SELECT COUNT(*) FROM t_order
+                WHERE status=30 AND COALESCE(finished_at,updated_at)>=FROM_UNIXTIME(?)
+                                AND COALESCE(finished_at,updated_at)<FROM_UNIXTIME(?)
+                """,Long.class,dayStart,nextDayStart);
         return ApiResponse.ok(Map.of(
-                "onSale",count("SELECT COUNT(*) FROM t_item WHERE status=1"),
-                "dealsToday",count("SELECT COUNT(*) FROM t_order WHERE status=30 AND DATE(updated_at)=CURDATE()"),
+                "onSale",count("""
+                        SELECT COUNT(*) FROM t_item i JOIN t_user u ON u.id=i.seller_id
+                        WHERE i.status=1 AND u.status=0
+                        """),
+                "dealsToday",dealsToday,
                 "pendingReports",count("SELECT COUNT(*) FROM t_report WHERE status=0"),
                 "pendingAuth",count("SELECT COUNT(*) FROM t_user_auth WHERE status=0"),
                 "pendingItems",count("SELECT COUNT(*) FROM t_item WHERE status=5")));
+    }
+
+    @GetMapping("/admin/order-conflicts")
+    public ApiResponse<?> orderConflicts(@RequestHeader(value=AUTH,required=false) String auth,
+                                          @RequestParam(defaultValue="7") int days) {
+        sessions.admin(auth);
+        if(!Set.of(1,7,30).contains(days)) throw new ApiException("请选择近 24 小时、7 天或 30 天");
+        return ApiResponse.ok(orderConflicts.board(days));
     }
     @GetMapping("/admin/users")
     public ApiResponse<?> users(@RequestHeader(value=AUTH,required=false) String auth) {
@@ -109,6 +134,54 @@ public class AdminController {
         var targets=db.queryForList(sql,Long.class,id);
         if(targets.isEmpty()) throw new ApiException(HttpStatus.NOT_FOUND,"举报对象不存在");
         return targets.get(0);
+    }
+
+    @GetMapping("/admin/items")
+    @Transactional(readOnly=true)
+    public ResponseEntity<ApiResponse<?>> items(@RequestHeader(value=AUTH,required=false) String auth,
+                                                @RequestParam(required=false) Integer status,
+                                                @RequestParam(required=false) Long categoryId,
+                                                @RequestParam(defaultValue="1") int page,
+                                                @RequestParam(defaultValue="12") int size) {
+        sessions.admin(auth);
+        if(status!=null && status!=1 && status!=3) throw new ApiException("商品状态须为在售或已售");
+        if(categoryId!=null && categoryId<1) throw new ApiException("商品分类编号无效");
+        if(page<1 || size<1 || size>50) throw new ApiException("页码须大于零，每页最多 50 条商品");
+
+        String categories="";
+        var filter=new StringBuilder(" WHERE i.status IN (1,3)");
+        var args=new ArrayList<Object>();
+        if(categoryId!=null) {
+            categories="""
+                    WITH RECURSIVE selected_categories(id,depth) AS (
+                        SELECT id,1 FROM t_category WHERE id=?
+                        UNION ALL
+                        SELECT c.id,p.depth+1 FROM t_category c JOIN selected_categories p ON c.parent_id=p.id WHERE p.depth<3
+                    )
+                    """;
+            filter.append(" AND i.category_id IN (SELECT id FROM selected_categories)");
+            args.add(categoryId);
+        }
+        if(status!=null) {
+            filter.append(" AND i.status=?");
+            args.add(status);
+        }
+        Long total=db.queryForObject(categories+"SELECT COUNT(*) FROM t_item i"+filter,Long.class,args.toArray());
+        args.add(size);
+        args.add((long)(page-1)*size);
+        var rows=db.queryForList(categories+"""
+                SELECT i.id,i.title,i.status,i.price,i.campus,i.published_at,c.name category_name,
+                       u.nickname seller_nickname,u.status seller_status,o.deal_price,
+                       COALESCE(o.finished_at,o.updated_at) sold_at
+                FROM t_item i
+                LEFT JOIN t_category c ON c.id=i.category_id
+                LEFT JOIN t_user u ON u.id=i.seller_id
+                LEFT JOIN t_order o ON i.status=3 AND o.id=(
+                    SELECT recent.id FROM t_order recent WHERE recent.item_id=i.id AND recent.status=30
+                    ORDER BY recent.id DESC LIMIT 1
+                )
+                """+filter+" ORDER BY i.updated_at DESC,i.id DESC LIMIT ? OFFSET ?",args.toArray());
+        return ResponseEntity.ok().header("X-Total-Count",String.valueOf(total)).body(ApiResponse.ok(rows));
     }
 
     @GetMapping("/admin/items/pending")
