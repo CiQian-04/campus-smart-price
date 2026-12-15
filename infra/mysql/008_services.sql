@@ -1,0 +1,22 @@
+CREATE TABLE IF NOT EXISTS t_order_case (
+ id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+ order_id BIGINT UNSIGNED NOT NULL,
+ applicant_id BIGINT UNSIGNED NOT NULL,
+ reason VARCHAR(300) NOT NULL,
+ decision VARCHAR(16), remark VARCHAR(300), admin_id BIGINT UNSIGNED,
+ created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, resolved_at DATETIME,
+ active_order BIGINT UNSIGNED GENERATED ALWAYS AS (IF(decision IS NULL,order_id,NULL)) STORED,
+ UNIQUE KEY uq_case_active(active_order), INDEX idx_cases(order_id,id)
+);
+CREATE TABLE IF NOT EXISTS t_notice (
+ id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+ user_id BIGINT UNSIGNED NOT NULL, target VARCHAR(20) NOT NULL,
+ order_id BIGINT UNSIGNED, content VARCHAR(500) NOT NULL,
+ is_read TINYINT NOT NULL DEFAULT 0, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+ INDEX idx_notice(user_id,id), INDEX idx_unread(user_id,is_read)
+);
+CREATE TABLE IF NOT EXISTS t_saved_item (
+ user_id BIGINT UNSIGNED NOT NULL,item_id BIGINT UNSIGNED NOT NULL,
+ favorite TINYINT NOT NULL DEFAULT 0, visited_at DATETIME, saved_at DATETIME,
+ PRIMARY KEY(user_id,item_id), INDEX idx_visited(user_id,visited_at)
+);

@@ -19,6 +19,22 @@ class FakeModel:
 
 
 class ConditionPricingTest(unittest.TestCase):
+    def test_retention_model_scales_by_original_and_only_handles_supported_inputs(self):
+        metadata=dict.fromkeys(("dataset","annotation_quality","splits","per_category_metrics",
+                                "quality_gate","feature_version"),{})
+        metadata.update(version="retention",target="retention_pct",training_categories={"2":120})
+        models={name:FakeModel([86,72,60,41,27]) for name in ("point","p10","p50","p90")}
+        with patch.object(app.state,"model",(metadata,models,True),create=True), \
+                patch.object(app.state,"load_error",False,create=True):
+            quotes=self.quotes(original_price=1000)
+            self.assert_ordered(quotes,"model")
+            self.assertEqual(quotes[1]["p50"],720)
+            self.assertTrue(quotes[1]["demoModel"])
+            self.assertLess(self.quotes(original_price=1000,used_months=5)[1]["p50"],720)
+            for row in (QuoteInput(category_id=2,category_median=500,condition_lvl=1),
+                        QuoteInput(category_id=10,original_price=500,condition_lvl=1)):
+                self.assertEqual(predict(row)["source"],"baseline")
+
     def quotes(self, candidates=(), original_price=1200, used_months=0):
         return [
             predict(QuoteInput(category_id=2, original_price=original_price, condition_lvl=grade, publish_month=12,
@@ -102,7 +118,7 @@ class ConditionPricingTest(unittest.TestCase):
     def test_model_corrects_crossed_quantiles_and_inverted_condition_prices(self):
         metadata = dict.fromkeys(("dataset", "annotation_quality", "splits", "per_category_metrics", "quality_gate",
                                   "feature_version"), {})
-        metadata.update(version="test", calibration={"log_margin": .1})
+        metadata.update(version="test", training_categories={"2":120}, calibration={"log_margin": .1})
         models = {
             "point": FakeModel([300, 600, 450, 350, 200]),
             "p10": FakeModel([280, 650, 420, 300, 150]),

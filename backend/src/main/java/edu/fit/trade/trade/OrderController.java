@@ -49,7 +49,7 @@ public class OrderController {
     record Transition(Integer status,Boolean accept) {}
     private static final String AUTH = "Authorization";
     private static final String ORDER_VIEW = """
-            SELECT o.*, buyer.nickname buyer_nickname,seller.nickname seller_nickname,
+            SELECT o.*,(SELECT id FROM t_order_case WHERE active_order=o.id) AS case_id, buyer.nickname buyer_nickname,seller.nickname seller_nickname,
                    CASE WHEN r.is_default=1 THEN 'default' WHEN r.id IS NOT NULL THEN 'reviewed'
                         WHEN o.status<>30 THEN 'unavailable'
                         WHEN CURRENT_TIMESTAMP < DATE_ADD(COALESCE(o.finished_at,o.updated_at), INTERVAL 7 DAY)
@@ -130,6 +130,8 @@ public class OrderController {
     @Transactional(readOnly=true)
     public ResponseEntity<ApiResponse<?>> mine(@RequestHeader(value=AUTH,required=false) String auth,
                                                @RequestParam(defaultValue="all") String role,
+                                               @RequestParam(defaultValue="") String q,
+                                               @RequestParam(required=false) Long itemId,
                                                @RequestParam(required=false) Integer status,
                                                @RequestParam(defaultValue="1") int page,
                                                @RequestParam(defaultValue="12") int size) {
@@ -151,6 +153,16 @@ public class OrderController {
             filter+=" AND o.status=?";
             args.add(status);
         }
+        if(itemId!=null) {
+            filter+=" AND o.item_id=?";
+            args.add(itemId);
+        }
+        if(q.length()>80) throw new ApiException("搜索关键词最多 80 字");
+        if(!q.isBlank()) {
+            filter+=" AND (LOCATE(?,o.order_no)>0 OR LOCATE(?,o.item_snapshot->>'$.title')>0)";
+            args.add(q.strip());
+            args.add(q.strip());
+        }
         Long total=db.queryForObject("SELECT COUNT(*) FROM t_order o"+filter,Long.class,args.toArray());
         args.add(0,uid);
         args.add(size);
@@ -166,7 +178,8 @@ public class OrderController {
         if(rows.isEmpty()) throw new ApiException(HttpStatus.NOT_FOUND,"订单不存在");
         var order=rows.get(0);
         participant(order,uid);
-        order.put("timeline",db.queryForList("SELECT * FROM t_order_log WHERE order_id=? ORDER BY id",id));
+        order.put("timeline",db.queryForList("SELECT l.*,UNIX_TIMESTAMP(created_at) AS epoch FROM t_order_log l WHERE order_id=? ORDER BY id",id));
+        order.put("cases",db.queryForList("SELECT reason,decision,remark FROM t_order_case WHERE order_id=? ORDER BY id DESC",id));
         return ApiResponse.ok(order);
     }
 
@@ -204,6 +217,7 @@ public class OrderController {
         if ((to==20 && uid!=seller) || (to==30 && uid!=buyer))
             throw new ApiException(HttpStatus.FORBIDDEN,"只有对应买卖方可执行此操作");
         if(from==to && Set.of(20,30,40).contains(to) && !(to==40 && Boolean.FALSE.equals(accept))) return moved(id,to);
+        if(from==20 && inReview(id)) throw new ApiException(HttpStatus.CONFLICT,"订单正在仲裁，请等待管理员处理");
         if (from==20 && to==40) {
             Number requestedBy=(Number)order.get("cancel_requested_by");
             if (requestedBy==null && accept==null) {
@@ -236,6 +250,12 @@ public class OrderController {
         if (to==40) itemStatus(attempt,2,1);
         if (to==30) {
             itemStatus(attempt,2,3);
+            db.update("""
+                INSERT INTO t_notice(user_id,target,content)
+                SELECT s.user_id,'favorites',CONCAT('收藏商品已售出 · ',i.title)
+                FROM t_saved_item s JOIN t_item i ON i.id=s.item_id
+                WHERE s.item_id=? AND s.favorite=1 AND s.user_id NOT IN (?,?)
+                """,item,buyer,seller);
             var address=order.get("meet_place");
             db.update("""
                 UPDATE t_meet_place SET use_count=COALESCE(use_count,0)+1
@@ -267,8 +287,124 @@ public class OrderController {
         return moved(id,to);
     }
 
+    record Appeal(String reason) {}
+    record Decision(long caseId,Boolean cancel,String remark) {}
+
+    @PostMapping("/{id}/appeal")
+    @Transactional
+    public ApiResponse<?> appeal(@RequestHeader(value=AUTH,required=false) String auth,@PathVariable long id,@RequestBody Appeal input) {
+        long uid=sessions.require(auth).id();
+        var order=find("SELECT * FROM t_order WHERE id=? FOR UPDATE",id);
+        participant(order,uid);
+        if(input.reason==null||input.reason.isBlank()||input.reason.length()>300) throw new ApiException("请填写 1 至 300 字的申请理由");
+        if(number(order,"status")!=20 || inReview(id)) throw new ApiException(HttpStatus.CONFLICT,"仅未进入仲裁的待面交订单可申请");
+        openCase(order,uid,input.reason.strip());
+        return moved(id,20);
+    }
+
+    private boolean inReview(long id) {
+        return !db.queryForList("SELECT id FROM t_order_case WHERE active_order=? FOR UPDATE",id).isEmpty();
+    }
+
+    private void openCase(Map<String,Object> order,long uid,String reason) {
+        long id=number(order,"id");
+        db.update("INSERT INTO t_order_case(order_id,applicant_id,reason) VALUES(?,?,?)",id,uid,reason);
+        log(new Attempt(id,number(order,"item_id"),"appeal",20,20,null),20,20,uid,"appeal");
+    }
+
+    @GetMapping("/cases")
+    public ApiResponse<?> cases(@RequestHeader(value=AUTH,required=false) String auth) {
+        sessions.admin(auth);
+        return ApiResponse.ok(db.queryForList("""
+            SELECT d.*,o.order_no,o.deal_price,o.meet_time,o.meet_place,o.buyer_id,o.seller_id,
+                   o.item_snapshot->>'$.title' AS title,b.nickname buyer,s.nickname seller,
+                   UNIX_TIMESTAMP(d.created_at) AS epoch
+            FROM t_order_case d JOIN t_order o ON o.id=d.order_id
+            JOIN t_user b ON b.id=o.buyer_id JOIN t_user s ON s.id=o.seller_id
+            ORDER BY d.decision IS NULL DESC,d.id DESC LIMIT 100
+            """));
+    }
+
+    @PostMapping("/{id}/resolve")
+    @Transactional
+    public ApiResponse<?> resolve(@RequestHeader(value=AUTH,required=false) String auth,@PathVariable long id,@RequestBody Decision input) {
+        long admin=sessions.admin(auth).id();
+        if(input.cancel==null||input.remark==null||input.remark.isBlank()||input.remark.length()>300)
+            throw new ApiException("请选择处理结果并填写 1 至 300 字的理由");
+        var order=find("SELECT * FROM t_order WHERE id=? FOR UPDATE",id);
+        if(number(order,"buyer_id")==admin||number(order,"seller_id")==admin)
+            throw new ApiException(HttpStatus.FORBIDDEN,"不能仲裁自己的交易");
+        int to=input.cancel?40:20;
+        var attempt=new Attempt(id,number(order,"item_id"),"resolve",20,to,null);
+        if(number(order,"status")!=20 || db.update("""
+                UPDATE t_order_case SET decision=?,remark=?,admin_id=?,resolved_at=NOW()
+                WHERE active_order=? AND id=?
+                """,input.cancel?"cancel":"resume",input.remark.strip(),admin,id,input.caseId)!=1)
+            throw new ApiException(HttpStatus.CONFLICT,"该申请已处理或订单状态已变化");
+        db.update("UPDATE t_order SET status=?,cancel_requested_by=NULL WHERE id=? AND status=20",to,id);
+        if(input.cancel) itemStatus(attempt,2,1);
+        log(attempt,20,to,admin,input.cancel?"case_cancel":"case_resume");
+        return moved(id,to);
+    }
+
+    // Meeting times are local Beijing DATETIME values. Log timestamps use the database clock.
+    private static final String OVERDUE="""
+        o.status=20 AND NOT EXISTS(SELECT 1 FROM t_order_case d WHERE d.active_order=o.id)
+        AND ((o.cancel_requested_by IS NOT NULL AND EXISTS (
+             SELECT 1 FROM t_order_log l WHERE l.order_id=o.id AND l.event_type='cancel_requested'
+             GROUP BY l.order_id HAVING MAX(l.created_at)<=NOW()-INTERVAL ? HOUR))
+          OR (o.meet_time<=DATE_ADD(UTC_TIMESTAMP(),INTERVAL 8 HOUR)-INTERVAL ? HOUR
+              AND NOT EXISTS(SELECT 1 FROM t_order_case d WHERE d.order_id=o.id AND d.decision='resume'
+                             AND d.resolved_at>NOW()-INTERVAL ? HOUR)))
+        """;
+
+    @Value("${orders.review-hours:24}")
+    private int reviewHours;
+
+    private void remind() {
+        var ids=db.queryForList("""
+            SELECT id FROM t_order o WHERE status=20 AND cancel_requested_by IS NULL
+              AND meet_time>DATE_ADD(UTC_TIMESTAMP(),INTERVAL 8 HOUR)
+              AND meet_time<=DATE_ADD(UTC_TIMESTAMP(),INTERVAL 510 MINUTE)
+              AND NOT EXISTS(SELECT 1 FROM t_notice WHERE order_id=o.id AND target='meeting')
+              AND NOT EXISTS(SELECT 1 FROM t_order_case WHERE active_order=o.id)
+            ORDER BY meet_time LIMIT 100
+            """,Long.class);
+        for(long id:ids) {
+            try {
+                transactions.executeWithoutResult(tx->{
+                    var order=find("SELECT * FROM t_order WHERE id=? FOR UPDATE",id);
+                    if(number(order,"status")!=20 || order.get("cancel_requested_by")!=null || inReview(id)) return;
+                    if(db.queryForObject("SELECT COUNT(*) FROM t_notice WHERE order_id=? AND target='meeting'",Integer.class,id)>0) return;
+                    for(String party:List.of("buyer_id","seller_id"))
+                        db.update("INSERT INTO t_notice(user_id,target,order_id,content) VALUES(?,'meeting',?,?)",
+                                number(order,party),id,"面交将在 30 分钟内开始，请确认地点和时间 · "+order.get("meet_place"));
+                });
+            } catch(RuntimeException error) {
+                LoggerFactory.getLogger(OrderController.class).error("event=meeting_reminder_failed orderId={}",id,error);
+            }
+        }
+    }
+
+    private void escalate() {
+        int hours=Math.max(1,reviewHours);
+        for(long id:db.queryForList("SELECT o.id FROM t_order o WHERE "+OVERDUE+" ORDER BY o.id LIMIT 100",Long.class,hours,hours,hours)) {
+            try {
+                transactions.executeWithoutResult(tx->{
+                    var order=find("SELECT * FROM t_order WHERE id=? FOR UPDATE",id);
+                    if(db.queryForObject("SELECT COUNT(*) FROM t_order o WHERE o.id=? AND "+OVERDUE,Integer.class,id,hours,hours,hours)==1)
+                        openCase(order,0,"面交逾期或取消申请超时，请核实是否已经交货");
+                });
+            } catch(RuntimeException error) {
+                LoggerFactory.getLogger(OrderController.class).error("event=order_review_failed orderId={}",id,error);
+            }
+        }
+    }
+
     @Scheduled(fixedDelayString="${orders.sweep-ms:60000}")
     public void closeExpired() {
+        remind();
+        escalate();
         var ids=db.queryForList("SELECT id FROM t_order WHERE status=10 AND created_at <= NOW()-INTERVAL ? HOUR ORDER BY id LIMIT 100",Long.class,timeoutHours);
         for (long id:ids) {
             try {
@@ -304,6 +440,24 @@ public class OrderController {
     private void log(Attempt attempt,int from,int to,long uid,String event) {
         checked(db.update("INSERT INTO t_order_log(order_id,from_status,to_status,operator_id,event_type) VALUES(?,?,?,?,?)",
                 attempt.orderId(),from,to,uid,event),attempt);
+        String content=switch(event) {
+            case "create" -> "买家已下单，请确认订单";
+            case "confirm" -> "订单已确认，请按时面交";
+            case "finish" -> "交易已完成，欢迎评价";
+            case "cancel_requested" -> "对方申请取消订单，请及时处理";
+            case "cancel_rejected" -> "对方拒绝了取消申请";
+            case "cancel" -> "订单已取消";
+            case "appeal" -> "订单已转入仲裁，请暂停交货";
+            case "case_cancel" -> "仲裁结束，订单已取消";
+            case "case_resume" -> "仲裁结束，订单恢复待面交";
+            default -> "订单超时已关闭";
+        };
+        db.update("""
+            INSERT INTO t_notice(user_id,target,order_id,content)
+            SELECT u.id,'orders',o.id,CONCAT('订单 ',o.order_no,' · ',?)
+            FROM t_order o JOIN t_user u ON u.id IN (o.buyer_id,o.seller_id)
+            WHERE o.id=? AND (u.id<>? OR ?='appeal')
+            """,content,attempt.orderId(),uid,event);
     }
     private void participant(Map<String,Object> order,long uid) {
         if (uid!=number(order,"buyer_id") && uid!=number(order,"seller_id"))

@@ -8,15 +8,12 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
-import java.time.LocalDate;
-import java.time.ZoneId;
 import java.util.*;
 
 @RestController
 @RequestMapping("/api/v1")
 public class AdminController {
     private static final String AUTH="Authorization";
-    private static final ZoneId CAMPUS_ZONE=ZoneId.of("Asia/Shanghai");
     private final JdbcTemplate db;
     private final Sessions sessions;
     private final CreditService credit;
@@ -29,28 +26,6 @@ public class AdminController {
     record Report(Integer targetType,Long targetId,Integer reasonType,String description) {}
     record Handle(Integer status,String remark) {}
     record Audit(Boolean approved,String reason) {}
-
-    @GetMapping("/admin/dashboard")
-    public ApiResponse<?> dashboard(@RequestHeader(value=AUTH,required=false) String auth) {
-        sessions.admin(auth);
-        LocalDate today=LocalDate.now(CAMPUS_ZONE);
-        long dayStart=today.atStartOfDay(CAMPUS_ZONE).toEpochSecond();
-        long nextDayStart=today.plusDays(1).atStartOfDay(CAMPUS_ZONE).toEpochSecond();
-        long dealsToday=db.queryForObject("""
-                SELECT COUNT(*) FROM t_order
-                WHERE status=30 AND COALESCE(finished_at,updated_at)>=FROM_UNIXTIME(?)
-                                AND COALESCE(finished_at,updated_at)<FROM_UNIXTIME(?)
-                """,Long.class,dayStart,nextDayStart);
-        return ApiResponse.ok(Map.of(
-                "onSale",count("""
-                        SELECT COUNT(*) FROM t_item i JOIN t_user u ON u.id=i.seller_id
-                        WHERE i.status=1 AND u.status=0
-                        """),
-                "dealsToday",dealsToday,
-                "pendingReports",count("SELECT COUNT(*) FROM t_report WHERE status=0"),
-                "pendingAuth",count("SELECT COUNT(*) FROM t_user_auth WHERE status=0"),
-                "pendingItems",count("SELECT COUNT(*) FROM t_item WHERE status=5")));
-    }
 
     @GetMapping("/admin/order-conflicts")
     public ApiResponse<?> orderConflicts(@RequestHeader(value=AUTH,required=false) String auth,
@@ -93,7 +68,7 @@ public class AdminController {
 
     @GetMapping("/reports/mine")
     public ApiResponse<?> myReports(@RequestHeader(value=AUTH,required=false) String auth) {
-        return ApiResponse.ok(db.queryForList("SELECT * FROM t_report WHERE reporter_id=? ORDER BY id DESC",sessions.require(auth).id()));
+        return ApiResponse.ok(db.queryForList("SELECT t_report.*,UNIX_TIMESTAMP(created_at) AS created_epoch FROM t_report WHERE reporter_id=? ORDER BY id DESC",sessions.require(auth).id()));
     }
 
     @GetMapping("/admin/reports")
@@ -120,6 +95,7 @@ public class AdminController {
         }
         db.update("UPDATE t_report SET status=?,handler_id=?,handled_at=NOW(),handle_remark=? WHERE id=?",
                 input.status,admin,input.remark,id);
+        db.update("INSERT INTO t_notice(user_id,target,content) SELECT reporter_id,'profile',CONCAT(?, ' #',id) FROM t_report WHERE id=?","举报已处理，请查看结果",id);
         log(admin,"handle-report","report",id,input.status);
         return ApiResponse.ok(true);
     }
@@ -171,6 +147,7 @@ public class AdminController {
         args.add((long)(page-1)*size);
         var rows=db.queryForList(categories+"""
                 SELECT i.id,i.title,i.status,i.price,i.campus,i.published_at,c.name category_name,
+                       (SELECT url FROM t_item_image WHERE item_id=i.id ORDER BY sort_no,id LIMIT 1) AS cover,
                        u.nickname seller_nickname,u.status seller_status,o.deal_price,
                        COALESCE(o.finished_at,o.updated_at) sold_at
                 FROM t_item i
@@ -200,7 +177,20 @@ public class AdminController {
         int status=input.approved?1:6;
         if(db.update("UPDATE t_item SET status=?,reject_reason=?,published_at=IF(?=1,NOW(),published_at) WHERE id=? AND status=5",
                 status,input.reason,status,id)!=1) throw new ApiException("商品不在待审核状态");
-        log(admin,"audit","item",id,status);
+        db.update("INSERT INTO t_notice(user_id,target,content) SELECT seller_id,'mine',CONCAT(?, ' #',id) FROM t_item WHERE id=?",input.approved?"商品审核通过":"商品审核未通过",id);
+          if(input.approved) {
+              db.update("""
+                  INSERT INTO t_notice(user_id,target,content)
+                  SELECT s.user_id,'favorites',CONCAT('收藏降价 · ',i.title,' 从 ¥',s.last_price,' 降至 ¥',i.price)
+                  FROM t_saved_item s JOIN t_item i ON i.id=s.item_id
+                  WHERE s.item_id=? AND s.favorite=1 AND s.user_id<>i.seller_id AND i.price<s.last_price
+                  """,id);
+              db.update("""
+                  UPDATE t_saved_item s JOIN t_item i ON i.id=s.item_id
+                  SET s.last_price=i.price WHERE s.item_id=? AND s.favorite=1
+                  """,id);
+          }
+          log(admin,"audit","item",id,status);
         return ApiResponse.ok(Map.of("status",status));
     }
 
@@ -221,6 +211,7 @@ public class AdminController {
         long admin=sessions.admin(auth).id();
         if(db.update("UPDATE t_item SET status=4 WHERE id=? AND status=1",id)!=1)
             throw new ApiException("仅在售商品可下架");
+        db.update("INSERT INTO t_notice(user_id,target,content) SELECT seller_id,'mine',CONCAT(?, ' #',id) FROM t_item WHERE id=?","商品已被管理员下架",id);
         log(admin,"offline","item",id,4);
         return ApiResponse.ok(true);
     }
@@ -230,7 +221,6 @@ public class AdminController {
         return ApiResponse.ok(db.queryForList("SELECT * FROM t_model_version ORDER BY first_seen DESC"));
     }
 
-    private Integer count(String sql) { return db.queryForObject(sql,Integer.class); }
     private void log(long admin,String action,String target,long id,int status) {
         db.update("INSERT INTO t_admin_log(admin_id,action,target_type,target_id,after_val) VALUES(?,?,?,?,JSON_OBJECT('status',?))",
                 admin,action,target,id,status);

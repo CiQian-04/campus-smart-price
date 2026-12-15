@@ -3,9 +3,11 @@ package edu.fit.trade.trade;
 import edu.fit.trade.common.*;
 import edu.fit.trade.user.Sessions;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
+import java.util.Collections;
 import java.util.Map;
 
 @RestController
@@ -38,7 +40,9 @@ public class ConversationController {
     public ApiResponse<?> list(@RequestHeader(value=AUTH,required=false) String auth) {
         long uid=sessions.require(auth).id();
         return ApiResponse.ok(db.queryForList("""
-                SELECT c.*,i.title,u.nickname,
+                SELECT c.*,i.title,i.price,i.campus,i.status AS item_status,u.nickname,
+                       UNIX_TIMESTAMP(c.updated_at) AS updated_epoch,
+                       (SELECT url FROM t_item_image WHERE item_id=i.id ORDER BY sort_no,id LIMIT 1) AS cover,
                        (SELECT content FROM t_message WHERE conversation_id=c.id ORDER BY id DESC LIMIT 1) last_msg,
                        (SELECT COUNT(*) FROM t_message WHERE conversation_id=c.id AND sender_id<>? AND is_read=0) unread
                 FROM t_conversation c JOIN t_item i ON i.id=c.item_id
@@ -48,18 +52,28 @@ public class ConversationController {
     }
     @GetMapping("/{id}/messages")
     @Transactional
-    public ApiResponse<?> messages(@RequestHeader(value=AUTH,required=false) String auth,@PathVariable long id,
-                                   @RequestParam(defaultValue="0") long before) {
+    public ResponseEntity<ApiResponse<?>> messages(@RequestHeader(value=AUTH,required=false) String auth,
+                                   @PathVariable long id,@RequestParam(defaultValue="0") long before,
+                                   @RequestParam(defaultValue="0") long after) {
         long uid=sessions.require(auth).id();
         participant(uid,id);
+        if(before<0 || after<0 || (before>0 && after>0)) throw new ApiException("消息分页参数无效");
+        boolean forward=after>0;
+        String range=forward?"id>? ORDER BY id ASC":"id<? ORDER BY id DESC";
+        long cursor=forward?after:(before>0?before:Long.MAX_VALUE);
         var messages=db.queryForList("""
-                SELECT * FROM (SELECT id,sender_id,content,created_at FROM t_message WHERE conversation_id=?
-                AND (?=0 OR id<?) ORDER BY id DESC LIMIT 50) history ORDER BY id
-                """,id,before,before);
-        if(before==0&&!messages.isEmpty())
-            db.update("UPDATE t_message SET is_read=1 WHERE conversation_id=? AND sender_id<>? AND id<=?",
-                    id,uid,messages.get(messages.size()-1).get("id"));
-        return ApiResponse.ok(messages);
+                SELECT id,sender_id,content,created_at,UNIX_TIMESTAMP(created_at) AS sent_epoch
+                FROM t_message WHERE conversation_id=? AND %s LIMIT 51
+                """.formatted(range),id,cursor);
+        boolean more=messages.size()>50;
+        if(more) messages.remove(50);
+        if(!forward) Collections.reverse(messages);
+        if(!messages.isEmpty())
+            db.update("""
+                    UPDATE t_message SET is_read=1 WHERE conversation_id=? AND sender_id<>?
+                    AND is_read=0 AND id BETWEEN ? AND ?
+                    """,id,uid,messages.get(0).get("id"),messages.get(messages.size()-1).get("id"));
+        return ResponseEntity.ok().header("X-Has-More",String.valueOf(more)).body(ApiResponse.ok(messages));
     }
     @PostMapping("/{id}/messages")
     @Transactional
@@ -70,8 +84,9 @@ public class ConversationController {
             throw new ApiException("消息需为 1 至 500 字");
         if(input.content.matches("(?is).*(https?://|www\\.|[0-9]{9,}|微信\\s*[：:]).*"))
             throw new ApiException("请移除外链或联系方式");
-        db.update("INSERT INTO t_message(conversation_id,sender_id,content) VALUES(?,?,?)",id,uid,input.content.strip());
+        // Serialize sends in a thread before allocating IDs so a forward cursor cannot skip a late commit.
         db.update("UPDATE t_conversation SET updated_at=NOW() WHERE id=?",id);
+        db.update("INSERT INTO t_message(conversation_id,sender_id,content) VALUES(?,?,?)",id,uid,input.content.strip());
         return ApiResponse.ok(Map.of("sent",true));
     }
     private void participant(long uid,long id) {

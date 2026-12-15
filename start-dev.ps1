@@ -109,6 +109,12 @@ switch ($Service) {
     $python = Join-Path $Root 'pricing-service\.venv\Scripts\python.exe'
     if (-not (Test-Path $python)) { throw '找不到 pricing-service\.venv，请从根目录重新运行启动脚本。' }
     Set-Location (Join-Path $Root 'pricing-service')
+    if (!$env:PRICING_MODEL_DIR -and !$env:PRICING_ALLOW_DEMO_MODEL -and
+        (Test-Path 'models\demo\.enabled') -and (Test-Path 'models\demo\demo.json')) {
+      $env:PRICING_MODEL_DIR='models/demo'
+      $env:PRICING_ALLOW_DEMO_MODEL='1'
+      Write-Host '正在使用本机模拟成交训练的演示模型。' -ForegroundColor Yellow
+    }
     & $python -m uvicorn app.main:app --host 127.0.0.1 --port 8001
   }
   'backend' {

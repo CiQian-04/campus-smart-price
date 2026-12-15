@@ -1,12 +1,22 @@
 <script setup>
 import {ref,onMounted,onUnmounted} from 'vue';
 import {ElMessage,ElMessageBox} from 'element-plus';
+import {DataBoard,Postcard,DocumentChecked,Goods,User,ChatDotSquare,Warning,
+  Collection,TrendCharts,Switch,Monitor} from '@element-plus/icons-vue';
 import api,{data,message} from './api';
+import AdminDashboard from './AdminDashboard.vue';
 import AdminItems from './AdminItems.vue';
 import OrderConflictBoard from './OrderConflictBoard.vue';
+import Cases from './Cases.vue';
 const props=defineProps({me:Object});
-const panels=[['dashboard','数据看板'],['verifications','认证审核'],['items/pending','商品审核'],['items','商品管理'],['users','用户管理'],['reports','举报处理'],['price-alerts','价格预警'],['model-versions','模型版本'],['pricing-quality','估价效果'],['order-conflicts','订单冲突'],['ops','运行监控']];
-const counts={onSale:'在售',dealsToday:'今日成交',pendingReports:'待处理举报',pendingAuth:'待审核认证',pendingItems:'待审核商品'};
+const panels=[
+  ['dashboard','数据看板',DataBoard,'工作台'],
+  ['verifications','认证审核',Postcard,'社区与交易'],['items/pending','商品审核',DocumentChecked],
+  ['items','商品管理',Goods],['cases','交易仲裁',Switch],['users','用户管理',User],['reports','举报处理',ChatDotSquare],
+  ['price-alerts','价格预警',Warning,'智能估价'],['model-versions','模型版本',Collection],
+  ['pricing-quality','估价效果',TrendCharts],['order-conflicts','订单冲突',Switch,'系统监控'],['ops','运行监控',Monitor]
+];
+const dashboardDays=ref(7);
 const current=ref('dashboard'), rows=ref(null), loading=ref(false), loadError=ref('');
 const auditId=ref(''), quoteAudit=ref(null);
 const advice={collect_samples:'积累样本',evaluate_candidate:'评估候选模型',review_retraining:'复核并考虑重训',monitor:'持续观察'};
@@ -25,7 +35,7 @@ async function load(path=current.value) {
   current.value=path;
   rows.value=null;
   loadError.value='';
-  if(path==='items'||path==='order-conflicts') {
+  if(path==='cases'||path==='dashboard'||path==='items'||path==='order-conflicts') {
     loading.value=false;
     return;
   }
@@ -82,14 +92,23 @@ onUnmounted(()=>{
 </script>
 
 <template>
-<section class="panel">
-  <h1>管理后台</h1>
-  <div class="actions"><el-button v-for="[path,label] in panels" :key="path" :type="path===current?'primary':''" @click="load(path)">{{label}}</el-button></div>
+<div class="admin-layout">
+  <nav class="admin-nav" aria-label="后台功能">
+    <template v-for="[path,label,icon,group] in panels" :key="path">
+      <small v-if="group">{{group}}</small>
+      <button :aria-current="path===current?'page':undefined" @click="load(path)">
+        <component :is="icon" aria-hidden="true"/>{{label}}
+      </button>
+    </template>
+  </nav>
+  <AdminDashboard v-if="current==='dashboard'" v-model:days="dashboardDays" @open="load"/>
+  <section v-else class="panel admin-detail">
+  <h1 v-if="current!=='order-conflicts'">{{panels.find(p=>p[0]===current)?.[1]}}</h1>
+  <Cases v-if="current==='cases'" :me="me"/>
   <AdminItems v-if="current==='items'"/>
   <OrderConflictBoard v-if="current==='order-conflicts'"/>
   <p v-if="loading" role="status">正在加载…</p>
   <div v-else-if="loadError" class="actions"><p role="alert">{{loadError}}</p><el-button @click="load()">重试</el-button></div>
-  <div v-if="current==='dashboard' && rows" class="actions"><p v-for="(value,key) in rows" :key="key">{{counts[key]}} {{value}}</p></div>
   <div v-if="current==='ops' && rows" class="ops-details">
     <p>请求 {{rows.httpRequests}} · 客户端错误 {{rows.httpClientErrors}} · 服务错误率 {{pct(rows.httpServerErrorRate)}}</p>
     <p>模型命中率 {{pct(rows.pricingModelRate)}} · 非模型报价 {{pct(rows.pricingFallbackRate)}} · 平均估价 {{rows.pricingAvgMs?.toFixed(1)}} 毫秒</p>
@@ -135,6 +154,7 @@ onUnmounted(()=>{
     </div>
   </article>
 </section>
+</div>
 <el-dialog v-model="photoDialog" title="学生证审核照片" width="min(720px,94vw)" @close="closePhoto">
   <p v-if="photoLoading" role="status">正在加载照片…</p>
   <img v-if="photoUrl" :src="photoUrl" class="student-card-review" alt="待审学生证照片">
@@ -147,3 +167,21 @@ onUnmounted(()=>{
   </template>
 </el-dialog>
 </template>
+<style scoped>
+.admin-layout{display:grid;grid-template-columns:174px minmax(0,1fr);gap:26px;align-items:start}
+.admin-nav{width:100%;display:flex;flex-direction:column;gap:3px;padding:12px;margin:0;background:white;border:1px solid #dfe9e3;border-radius:15px}
+.admin-nav small{font-size:12px;font-weight:600;color:#6c8177;padding:15px 13px 7px}
+.admin-nav small:first-child{padding-top:5px}
+.admin-nav button{display:flex;gap:11px;align-items:center;padding:11px 14px;font-size:14px;border-radius:9px;color:#455c51}
+.admin-nav svg{width:18px;height:18px}
+.admin-nav button:hover{background:#f2f7f4}
+.admin-nav button[aria-current]{background:#e1f2e9;color:#116242;font-weight:700}
+.admin-detail{min-width:0;overflow-wrap:anywhere}
+@media(max-width:1000px){
+  .admin-layout{grid-template-columns:minmax(0,1fr);gap:16px}
+  .admin-nav{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));padding:6px}
+  .admin-nav small,.admin-nav svg{display:none}
+  .admin-nav button{padding:8px 0;justify-content:center;font-size:13px}
+}
+@media(max-width:640px){.admin-nav{grid-template-columns:repeat(4,minmax(0,1fr))}}
+</style>

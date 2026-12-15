@@ -66,10 +66,7 @@ public class AuthController {
                 || r.password.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > 72) {
             throw new ApiException("密码至少 8 位，UTF-8 编码最多 72 字节");
         }
-        String nickname = Objects.toString(r.nickname, "").strip();
-        if (nickname.length() < 2 || nickname.length() > 12) {
-            throw new ApiException("昵称须为 2–12 个字符，首尾空白不计");
-        }
+        String nickname = validateNickname(r.nickname);
         String email = Objects.toString(r.email, "").strip();
         if (email.length() > 64 || !EMAIL.matcher(email).matches()) {
             throw new ApiException("请输入有效邮箱，例如 name@qq.com、name@163.com 或 name@gmail.com，最多 64 个字符");
@@ -115,6 +112,40 @@ public class AuthController {
     public ApiResponse<?> logout(@RequestHeader(value="Authorization",required=false) String auth) {
         sessions.logout(auth);
         return ApiResponse.ok(true);
+    }
+
+    private static String validateNickname(String value) {
+        String nickname = Objects.toString(value, "").strip();
+        if (nickname.length() < 2 || nickname.length() > 12)
+            throw new ApiException("昵称须为 2–12 个字符，首尾空白不计");
+        return nickname;
+    }
+
+    record Profile(String nickname, String campus) {}
+
+    @PutMapping("/users/me/profile")
+    public ApiResponse<?> updateProfile(@RequestHeader(value="Authorization",required=false) String auth,
+                                        @RequestBody Profile profile) {
+        long uid=sessions.require(auth).id();
+        String nickname=validateNickname(profile.nickname);
+        String campus=Objects.toString(profile.campus,"").strip();
+        if (!Set.of("","马尾校区","连江校区").contains(campus))
+            throw new ApiException("请选择马尾校区或连江校区");
+        db.update("UPDATE t_user SET nickname=?,campus=? WHERE id=?",nickname,campus.isEmpty()?null:campus,uid);
+        return ApiResponse.ok(true);
+    }
+
+    @GetMapping("/users/me/overview")
+    public ApiResponse<?> overview(@RequestHeader(value="Authorization",required=false) String auth) {
+        long uid=sessions.require(auth).id();
+        return ApiResponse.ok(db.queryForMap("""
+            SELECT COUNT(CASE WHEN status=10 THEN 1 END) AS pending,
+                   COUNT(CASE WHEN status=20 THEN 1 END) AS meeting,
+                   (SELECT COUNT(*) FROM t_item WHERE seller_id=? AND status=1) AS selling,
+                   (SELECT COUNT(*) FROM t_message m JOIN t_conversation c ON c.id=m.conversation_id
+                    WHERE (c.buyer_id=? OR c.seller_id=?) AND m.sender_id<>? AND m.is_read=0) AS unread
+            FROM t_order WHERE (buyer_id=? OR seller_id=?) AND status IN (10,20)
+            """,uid,uid,uid,uid,uid,uid));
     }
 
     @GetMapping({"/auth/me","/users/me"})
@@ -200,6 +231,8 @@ public class AuthController {
         if (current!=1 || db.update("UPDATE t_user_auth SET status=?,auditor_id=?,audited_at=NOW(),reject_reason=? WHERE id=? AND status=0",
                 audit.status,admin,audit.reason,id)!=1) throw new ApiException("认证已处理");
         db.update("UPDATE t_user SET auth_status=? WHERE id=?",audit.status==1?2:3,uid);
+        db.update("INSERT INTO t_notice(user_id,target,content) VALUES(?,'profile',?)",uid,
+                audit.status==1?"校园认证已通过，可以发布商品":"校园认证未通过，请查看审核意见");
         db.update("INSERT INTO t_admin_log(admin_id,action,target_type,target_id,after_val) VALUES(?,'verify','user',?,JSON_OBJECT('auth_status',?))",
                 admin,uid,audit.status==1?2:3);
         return ApiResponse.ok(true);

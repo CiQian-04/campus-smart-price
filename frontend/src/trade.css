@@ -1,0 +1,41 @@
+.trade-page{--ink:#153f31;--soft:#62776b;--rule:#e3ebe5;--paper:#fff;color:var(--ink)}
+.page-title,.trade-line,.trade-controls,.trade-body{display:flex;align-items:center;gap:12px}
+.page-title,.trade-line{justify-content:space-between}
+.page-title{margin:4px 0 21px}
+.page-title h1{font-size:28px;letter-spacing:.02em;margin:0}
+.page-title p{font-size:14px;color:var(--soft);margin:5px 0 0}
+.trade-page .el-button{border-radius:8px}
+.page-title .el-button{height:38px}
+.inventory{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}
+.trade-card,.trade-empty{background:var(--paper);border:1px solid #dae6de;border-radius:16px;box-shadow:0 4px 16px #23472a04}
+.trade-card{padding:18px 20px 14px;display:flex;flex-direction:column;min-width:0;transition:border-color .18s}
+.trade-card:hover{border-color:#b7d2c2}
+.trade-body{gap:16px;margin-bottom:16px}
+.trade-info{flex:1;min-width:0;overflow-wrap:anywhere}
+.trade-info h2{margin:0;font-size:17px;line-height:1.45;color:#203d32}
+.trade-info p{color:var(--soft);font-size:14px;line-height:1.6;margin:6px 0}
+.trade-card small{font-size:13px;color:var(--soft)}
+.trade-price{font-size:21px;color:#ac4828;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.trade-status{font-size:12px;line-height:1.5;padding:4px 10px;border-radius:7px;flex:none;align-self:flex-start}
+.trade-status.muted{background:#f0f2f3;color:#576572}
+.trade-status.good{background:#e2f3e6;color:#176441}
+.trade-status.pending{background:#fff2d9;color:#88520e}
+.trade-status.alert,.trade-hint.caution{background:#fff0eb;color:#a64228}
+.trade-controls{justify-content:flex-end;gap:8px;flex-wrap:wrap;border-top:1px solid var(--rule);padding-top:12px;margin-top:auto}
+.trade-controls .el-button+.el-button{margin:0}
+.trade-hint{margin:0 0 12px;padding:9px 12px;border-radius:8px;background:#f2f7f3;font-size:13px;line-height:1.65;overflow-wrap:anywhere}
+@media(max-width:880px){.inventory{grid-template-columns:minmax(0,1fr)}}
+@media(max-width:700px){
+  .page-title{margin:0 0 16px;gap:6px}
+  .page-title h1{font-size:23px}
+  .page-title p{font-size:13px}
+  .page-title .el-button{padding:8px 11px}
+  .trade-card{padding:14px}
+  .trade-line{gap:6px}
+  .trade-info h2{font-size:15px}
+  .trade-body{gap:12px}
+  .trade-price{font-size:18px}
+  .trade-info p,.trade-card small{font-size:12px}
+  .trade-status{padding:3px 7px}
+  .trade-controls .el-button{padding:8px 10px}
+}

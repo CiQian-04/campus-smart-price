@@ -40,7 +40,7 @@ public class PricingQuality {
                        AVG(IF(f.feedback_state='valid',(q.p90-q.p10)/NULLIF(f.deal_price,0),NULL))
                 FROM t_price_feedback f JOIN t_order o ON o.id=f.order_id
                 LEFT JOIN t_price_quote q ON q.id=f.quote_id
-                WHERE COALESCE(o.finished_at,o.updated_at)>=NOW()-INTERVAL 30 DAY
+                WHERE f.feedback_state<>'synthetic' AND COALESCE(o.finished_at,o.updated_at)>=NOW()-INTERVAL 30 DAY
                 GROUP BY f.category_id,COALESCE(f.quote_source,'none'),COALESCE(f.model_version,'none')
                 ON DUPLICATE KEY UPDATE total_count=VALUES(total_count),valid_count=VALUES(valid_count),
                        missing_count=VALUES(missing_count),anomaly_count=VALUES(anomaly_count),mae=VALUES(mae),

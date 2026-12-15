@@ -1,7 +1,11 @@
 <script setup>
 import {computed,defineAsyncComponent,onMounted,onUnmounted,reactive,ref,watch} from 'vue';
 import {ElMessage,ElMessageBox} from 'element-plus';
+import {WarningFilled,Plus} from '@element-plus/icons-vue';
 import api,{clearSession,data,message,setSession} from './api';
+import TradeToolbar from './TradeToolbar.vue';
+import TradeCover from './TradeCover.vue';
+import './trade.css';
 import ItemFields from './ItemFields.vue';
 import QuoteResult from './QuoteResult.vue';
 import {usePagedList} from './usePagedList';
@@ -9,12 +13,55 @@ import ListPager from './ListPager.vue';
 import StudentCardField from './StudentCardField.vue';
 import {prepareJpeg} from './images';
 
+import Notices from './Notices.vue';
+const QuoteHistory=defineAsyncComponent(()=>import('./QuoteHistory.vue'));
+const showHistory=ref(false),comparison=ref(null),favoriteRoute=ref(0);
+function resetQuote(){
+  clearQuote();
+  comparison.value=null;
+  Object.assign(quoteForm,blankQuote());
+}
+function reuseQuote({form,base}){
+  showHistory.value=false;
+  resetQuote();
+  Object.assign(quoteForm,form);
+  comparison.value=base;
+  go('quote');
+}
+const favorite=ref(false),savingFavorite=ref(false),profileReports=ref(false);
+function openNotice(row) {
+  if(row.target==='favorites'){
+    favoriteRoute.value++;
+    profileReports.value=false;
+    return go('profile');
+  }
+  favoriteRoute.value=0;
+  if(row.target==='meeting') row={...row,target:'orders'};
+  if(row.target==='orders') orderId.value=row.order_id;
+  if(row.target==='profile') profileReports.value=row.content.startsWith('举报');
+  go(row.target);
+}
+async function toggleFavorite(){
+  const id=selected.value.id;
+  savingFavorite.value=true;
+  await run(async()=>{
+    const saved=await data(api.post('/users/me/saved/'+id,null,{params:{favorite:!favorite.value}}));
+    if(selected.value?.id===id) favorite.value=saved;
+  });
+  savingFavorite.value=false;
+}
+function publishQuote(){
+  edit();
+  Object.assign(form,quoteForm,{price:quote.value.p50});
+}
+const Valuation=defineAsyncComponent(()=>import('./Valuation.vue'));
 const Orders=defineAsyncComponent(()=>import('./Orders.vue'));
+const Profile=defineAsyncComponent(()=>import('./Profile.vue'));
 const Inbox=defineAsyncComponent(()=>import('./Inbox.vue'));
 const tab=ref('market'), me=ref(null), login=ref(''), categories=ref([]);
 const catalog=usePagedList('/search/items',20), mine=usePagedList('/items/mine',12);
 const selected=ref(null), related=ref([]), dialog=ref(false), editing=ref(null), quote=ref(null), preview=ref(null);
-const initialChat=ref(null), orderId=ref(null), logs=ref([]), reports=ref([]), realName=ref('');
+const initialChat=ref(null), orderId=ref(null), orderStatus=ref(null), realName=ref('');
 const includeVerification=ref(false), registerName=ref(''), registerPhoto=ref(null), profilePhoto=ref(null);
 const accountSubmitting=ref(false), verificationSubmitting=ref(false);
 const credentials=reactive({studentNo:'',password:'',nickname:'',email:''});
@@ -28,8 +75,17 @@ const meetCampus=ref('');
 const meetCampuses=computed(()=>[...new Set(places.value.map(place=>place.campus))]);
 const campusPlaces=computed(()=>places.value.filter(place=>place.campus===meetCampus.value));
 let photoSelection=0;
-const form=reactive(blank()), quoteForm=reactive({...blank(),originalPrice:100});
+const form=reactive(blank()), quoteForm=reactive(blankQuote());
 const labels=['','全新','几乎全新','轻微使用痕迹','明显使用痕迹','功能完好但有缺陷'];
+const mineFilters=reactive({q:'',status:null}),saleItem=ref(null);
+function searchMine(params={q:'',status:null}){
+  Object.assign(mineFilters,params);
+  return mine.load(1,mineFilters);
+}
+function showSales(item){
+  saleItem.value={id:item.id,title:item.title};
+  go('orders');
+}
 const statuses=['草稿','在售','已预订','已售出','已下架','待审核','审核驳回'];
 const nav=[['market','商品集市'],['quote','智能估价'],['mine','我的商品'],['orders','我的订单'],
   ['chat','消息'],['profile','个人中心']];
@@ -58,9 +114,11 @@ watch(quoteForm,clearQuote);
 const estimateFields=Object.keys(form).filter(key=>key!=='price').map(key=>()=>form[key]);
 watch([...estimateFields,urls,()=>itemPhotos.value.length,dialog],clearPreview);
 
+function blankQuote() {
+  return {categoryId:1,originalPrice:100,conditionLvl:3,usedMonths:0,accessories:2,inWarranty:false};
+}
 function blank() {
-  return {categoryId:1,title:'',description:'',brand:'',originalPrice:undefined,price:undefined,
-    conditionLvl:3,usedMonths:0,accessories:2,inWarranty:false,campus:''};
+  return {...blankQuote(),originalPrice:undefined,title:'',description:'',brand:'',price:undefined,campus:''};
 }
 async function run(work,toast) {
   try { const result=await work(); if(toast) ElMessage.success(toast); return result; }
@@ -79,21 +137,22 @@ async function suggestions(text,callback) {
     callback(terms.map(value=>({value})));
   } catch { callback([]); }
 }
-async function go(next) {
+async function go(next,status=null) {
+  if(next!=='profile') {profileReports.value=false;favoriteRoute.value=0;}
+  if(next!=='orders') saleItem.value=null;
+  orderStatus.value=status;
   if(next!=='market'&&!me.value) {login.value='login';return;}
   tab.value=next;
   await run(async()=>{
     if(next==='market') await market();
-    if(next==='mine') { await refreshMe(); await mine.load(1); }
-    if(next==='profile') {
-      await refreshMe();
-      [logs.value,reports.value]=await Promise.all([data(api.get('/users/me/credit-logs')),data(api.get('/reports/mine'))]);
-    }
+    if(next==='mine') { await refreshMe(); await searchMine(); }
+    if(next==='profile') await refreshMe();
   });
 }
 function expire() {
+  selected.value=null; profileReports.value=false;
   me.value=null; tab.value='market'; initialChat.value=null; orderId.value=null; login.value='login'; dialog.value=false;
-  clearQuote(); clearPreview(); reports.value=[]; logs.value=[]; mine.reset();
+  showHistory.value=false; favoriteRoute.value=0;resetQuote(); clearPreview(); orderStatus.value=null; saleItem.value=null; mine.reset();
   realName.value=''; profilePhoto.value=null; resetRegisterPhoto();
 }
 function resetRegisterPhoto() {
@@ -152,7 +211,16 @@ async function apply() {
 }
 async function detail(id) {
   await run(async()=>{
-    [selected.value,related.value]=await Promise.all([data(api.get('/items/'+id)),data(api.get('/items/'+id+'/similar'))]);
+    const uid=me.value?.id;
+    const [item,similar]=await Promise.all([data(api.get('/items/'+id)),data(api.get('/items/'+id+'/similar'))]);
+    favorite.value=false;
+    if(uid && uid===me.value?.id) {
+      try { favorite.value=await data(api.post('/users/me/saved/'+id)); }
+      catch(e) { ElMessage.warning('未能同步浏览记录，请重新打开商品'); }
+    }
+    if(uid!==me.value?.id) return;
+    selected.value=item;
+    related.value=similar;
     meet.meetPlace=meet.meetTime='';
     pendingOrderRequest=null;
     places.value=[];
@@ -171,7 +239,7 @@ function edit(item=null) {
   editing.value=item;
   Object.assign(form,item?{categoryId:item.category_id,title:item.title,description:item.description??'',brand:item.brand??'',
     originalPrice:Number(item.original_price),price:Number(item.price),conditionLvl:item.condition_lvl,usedMonths:item.used_months,
-    accessories:item.accessories,inWarranty:Boolean(item.in_warranty),campus:item.campus??''}:blank());
+    accessories:item.accessories,inWarranty:Boolean(item.in_warranty),campus:item.campus??''}:{...blank(),campus:me.value.campus||''});
   preview.value=null;urls.value='';dialog.value=true;
   resetItemPhotos();
 }
@@ -300,16 +368,27 @@ onUnmounted(()=>{
 <template>
   <header><div class="bar">
     <button class="brand" @click="go('market')">拾集 · 校园集市</button>
+    <Notices v-if="me" :key="me.id" @open="openNotice"/>
     <el-button v-if="!me" @click="login='login'">登录 / 注册</el-button><el-button v-else text @click="logout">退出登录</el-button>
   </div><nav aria-label="主导航">
     <button v-for="[key,label] in nav" :key="key" :class="{active:key===tab}" @click="go(key)">{{label}}</button>
-    <a href="/admin">管理后台</a>
+    <a v-if="me?.role===1" href="/admin">管理后台</a>
   </nav></header>
 
   <main class="wrap">
     <section v-if="tab==='market'">
-      <div class="row"><div><h1>商品集市</h1><p>找教材、数码和校园闲置，约在校内面交。</p></div>
-        <div><el-button type="primary" :disabled="!verified" @click="edit()">发布闲置</el-button><small v-if="!verified"> 需先完成校园认证</small></div></div>
+      <section class="market-head">
+        <div><small>马尾校区　/　连江校区</small><h1>校园闲置，好物再相遇</h1>
+        <div class="actions"><button @click="verified?edit():go('profile')">发布闲置</button>
+          <button @click="go('quote')">试试智能估价</button></div></div>
+        <div class="campus-art" aria-hidden="true">
+          <svg viewBox="0 0 300 126" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linejoin="round">
+            <circle cx="233" cy="48" r="34" fill="#f5d492" stroke="none"/>
+            <path d="M0 120h296M40 120V66h54v54m107 0V66h55v54M91 51l56-35 57 35H91Zm7 5h99v64H98zM109 64h77m-77 48h77M116 65v47m11-47v47m42-47v47m11-47v47M139 112V88a9 9 0 0 1 18 0v24M52 77h30m-30 13h30m-30 13h30m131-26h30m-30 13h30m-30 13h30"/>
+            <circle cx="147" cy="38" r="7"/><path d="M20 120V88m0 13C-15 97 21 38 24 65s19 32-4 36Zm257 19V92m0 12c-28-4-9-43 0-43s29 41 0 43ZM64 30l9 5 10-7m-41-7 8 4 7-5"/>
+          </svg>
+        </div>
+      </section>
       <div class="panel quick-categories" role="group" aria-label="按商品分类快速查询">
         <strong>商品分类</strong>
         <el-button round :type="filters.categoryId==null?'primary':''" :aria-pressed="filters.categoryId==null" @click="quickCategory(null)">全部</el-button>
@@ -328,12 +407,15 @@ onUnmounted(()=>{
         <el-button v-for="[key,label] in [['latest','最新发布'],['priceAsc','价格从低到高'],['priceDesc','价格从高到低']]" :key="key"
           size="small" :type="filters.sort===key?'primary':''" :aria-pressed="filters.sort===key"
           @click="filters.sort=key;market()">{{label}}</el-button>
+        <el-button v-if="me?.campus" size="small" :type="filters.campus===me.campus?'primary':''"
+          @click="filters.campus=filters.campus===me.campus?'':me.campus;market()">同校区</el-button>
         <small v-if="!catalog.loading&&!catalog.error">共 {{catalog.total}} 件商品</small>
       </div>
       <p v-if="catalog.loading" role="status">正在加载商品…</p>
       <p v-else-if="catalog.error" role="alert">{{catalog.error}} <el-button text @click="market">重试</el-button></p>
       <el-empty v-else-if="!catalog.rows.length" description="暂无符合条件的商品"/>
       <div v-else class="cards"><button v-for="item in catalog.rows" :key="item.id" class="card" @click="detail(item.id)">
+        <span v-if="item.cover?.startsWith('/demo-goods/')" class="sample-label">演示</span>
         <img v-if="item.cover" :src="item.cover" :alt="item.title" loading="lazy"><div v-else class="empty-cover">暂无图片</div>
         <div class="card-text"><small>{{categoryName(item.category_id)}} · {{labels[item.condition_lvl]}}</small>
           <h2>{{item.title}}</h2><strong class="price">¥{{item.price}}</strong><p>{{item.campus || '校内面交'}}</p></div>
@@ -341,48 +423,67 @@ onUnmounted(()=>{
       <ListPager :list="catalog"/>
     </section>
 
-    <section v-if="tab==='quote'" class="panel">
-      <h1>智能估价</h1><el-form label-position="top" novalidate @submit.prevent="estimate()">
-        <ItemFields :form="quoteForm" :categories="categoryOptions"/>
-        <el-button type="primary" native-type="submit" :loading="estimating">获取估价</el-button>
-      </el-form><QuoteResult :quote="quote"/>
-    </section>
+    <QuoteHistory v-if="showHistory&&me" :categories="categoryOptions" :labels="labels" @close="showHistory=false" @reuse="reuseQuote"/>
+    <Valuation :comparison="comparison" @history="showHistory=true" @unlink="comparison=null" v-if="tab==='quote'" :form="quoteForm" :categories="categoryOptions" :quote="quote"
+      :verified="verified" :loading="estimating" @publish="publishQuote" @profile="go('profile')"
+      @reset="resetQuote" @estimate="estimate()"/>
 
-    <section v-if="tab==='mine'" class="panel">
-      <div class="row"><h1>我的商品</h1><el-button :disabled="!verified" @click="edit()">新建商品</el-button></div>
-      <p v-if="!verified">需先完成校园认证</p>
+    <section v-if="tab==='mine'" class="trade-page">
+      <div class="page-title">
+        <div><h1>我的商品</h1><p>管理闲置、草稿与审核进度</p></div>
+        <el-button v-if="verified" type="primary" :icon="Plus" @click="edit()">新建商品</el-button>
+        <el-button v-else type="primary" @click="go('profile')">{{me?.auth_status===1?'查看认证进度':'去认证'}}</el-button>
+      </div>
+      <p v-if="!verified">通过校园认证后即可发布商品。</p>
+      <TradeToolbar :filters="mineFilters" :list="mine" :statuses="[1,2,3,5,6,4,0].map(n=>[n,statuses[n]])"
+        placeholder="搜索我的商品标题" @search="searchMine"/>
       <p v-if="mine.loading" role="status">正在加载商品…</p>
       <p v-else-if="mine.error" role="alert">{{mine.error}} <el-button text @click="mine.load()">重试</el-button></p>
-      <el-empty v-else-if="!mine.rows.length" description="暂无商品"/>
-      <article v-for="item in mine.rows" v-else :key="item.id" class="row">
-        <div><strong>{{item.title}}</strong><p>{{categoryName(item.category_id)}} · ¥{{item.price}} · {{statuses[item.status]}}</p><p v-if="item.reject_reason">{{item.reject_reason}}</p></div>
-        <div class="actions">
-          <el-button v-if="[0,1,4,5,6].includes(item.status)" :disabled="!verified" @click="edit(item)">编辑</el-button>
-          <el-button v-if="item.status===0" @click="act(item,'publish')">提交审核</el-button>
-          <el-button v-if="item.status===1" @click="act(item,'offline')">下架</el-button>
-          <el-button v-if="item.status===4" @click="act(item,'relist')">重新上架</el-button>
-          <el-button v-if="[0,4,6].includes(item.status)" @click="act(item,'delete')">删除</el-button>
-        </div>
-      </article>
+      <el-empty v-else-if="!mine.rows.length" class="trade-empty" :description="mineFilters.q||mineFilters.status!=null?'没有符合条件的商品':'还没有发布过商品'">
+        <el-button v-if="mineFilters.q||mineFilters.status!=null" @click="searchMine()">查看全部商品</el-button>
+        <el-button v-else @click="go('quote')">先估个价</el-button>
+      </el-empty>
+      <div v-else class="inventory">
+        <article v-for="item in mine.rows" :key="item.id" class="trade-card">
+          <div class="trade-body">
+            <TradeCover :src="item.cover"/>
+            <div class="trade-info">
+              <div class="trade-line">
+                <h2>{{item.title||'未命名草稿'}}</h2>
+                <span class="trade-status" :class="['muted','good','pending','muted','muted','pending','alert'][item.status]">{{statuses[item.status]}}</span>
+              </div>
+              <p>{{[categoryName(item.category_id),labels[item.condition_lvl],item.campus].filter(Boolean).join(' · ')}}</p>
+              <div class="trade-line">
+                <strong class="trade-price">{{item.price==null?'待定价':'¥'+Number(item.price).toFixed(2)}}</strong>
+                <small>浏览 {{item.view_count||0}} 次</small>
+              </div>
+            </div>
+          </div>
+          <p v-if="item.status===6" class="trade-hint caution">审核意见 · {{item.reject_reason||'请修改后重新提交审核'}}</p>
+          <div class="trade-controls">
+            <el-button v-if="item.status===1" text @click="detail(item.id)">查看详情</el-button>
+            <el-button v-if="[2,3].includes(item.status)" @click="showSales(item)">查看关联订单</el-button>
+            <el-button v-if="[0,4,6].includes(item.status)" text type="danger" @click="act(item,'delete')">删除</el-button>
+            <el-button v-if="item.status===1" @click="act(item,'offline')">下架</el-button>
+            <el-button v-if="[0,1,4,5,6].includes(item.status)" :disabled="!verified" :type="[1,6].includes(item.status)?'primary':''" @click="edit(item)">编辑</el-button>
+            <el-button v-if="item.status===0" type="primary" @click="act(item,'publish')">提交审核</el-button>
+            <el-button v-if="item.status===4" type="primary" @click="act(item,'relist')">重新上架</el-button>
+          </div>
+        </article>
+      </div>
       <ListPager :list="mine"/>
     </section>
 
-    <Orders v-if="tab==='orders' && me" :me="me" :initial-id="orderId" @opened="orderId=null"/>
-    <Inbox v-if="tab==='chat' && me" :me="me" :initial-chat="initialChat"/>
+    <Orders @market="go('market')" :initial-item="saleItem" v-if="tab==='orders' && me" :me="me" :initial-id="orderId" :initial-status="orderStatus" @opened="orderId=null"/>
+    <Inbox v-if="tab==='chat' && me" :me="me" :initial-chat="initialChat"
+      @opened="initialChat=null" @item="detail"/>
 
-    <section v-if="tab==='profile' && me" class="panel">
-      <h1>{{me.nickname}}</h1><p>{{['未认证','审核中','已认证','已驳回'][me.auth_status]}} · 信用 {{me.credit_score}} · 已成交 {{me.deal_count}} 笔</p>
-      <p v-if="me.reject_reason">审核意见：{{me.reject_reason}}</p>
-      <p v-if="me.auth_status===1">认证资料已提交，根据管理员审核结果更新认证状态。</p>
+    <Profile :key="favoriteRoute+'-'+profileReports" :open-favorites="favoriteRoute>0" @history="showHistory=true" :show-reports="profileReports" @item="detail" @changed="clearSession();expire()" v-if="tab==='profile' && me" :me="me" @go="go" @refresh="run(refreshMe)">
       <el-form v-if="[0,3].includes(me.auth_status)" label-position="top" @submit.prevent="apply">
         <StudentCardField v-model:name="realName" v-model:photo="profilePhoto"/>
         <el-button type="primary" native-type="submit" :loading="verificationSubmitting" :disabled="!realName.trim()||!profilePhoto">{{me.auth_status===3?'重新提交认证':'申请校园认证'}}</el-button>
       </el-form>
-      <h2>信用流水</h2><p v-if="!logs.length">暂无信用变动</p>
-      <p v-for="(entry,index) in logs" :key="index">{{entry.reason}} · {{entry.change_val>0?'+':''}}{{entry.change_val}} · {{entry.created_at}}</p>
-      <h2>我的举报</h2><p v-if="!reports.length">暂无举报</p>
-      <p v-for="entry in reports" :key="entry.id">#{{entry.id}} · {{['待处理','成立','不成立'][entry.status]}} · {{entry.handle_remark || entry.description}}</p>
-    </section>
+    </Profile>
   </main>
 
   <el-dialog :model-value="Boolean(login)" @close="closeAccount" :title="login==='register'?'注册':'登录'" width="min(440px,94vw)">
@@ -438,13 +539,21 @@ onUnmounted(()=>{
         <el-button native-type="submit" type="primary" :loading="itemSaving" :disabled="photosLoading">{{editing?'保存修改':'提交审核'}}</el-button></div>
     </el-form>
   </el-dialog>
-  <el-dialog :model-value="Boolean(selected)" @close="selected=null" :title="selected?.title" width="min(660px,94vw)">
+  <el-dialog :model-value="Boolean(selected)" @close="selected=null" width="min(660px,94vw)">
+    <template #header="{titleId,titleClass}">
+      <button v-if="selected && me && selected.seller_id!==me.id" type="button" class="report-item"
+        aria-label="举报商品" title="举报商品" @click="report">
+        <WarningFilled aria-hidden="true"/>
+      </button>
+      <span :id="titleId" :class="titleClass" class="item-detail-title" role="heading" aria-level="2">{{selected?.title}}</span>
+    </template>
     <template v-if="selected">
       <div v-if="selected.images?.length" class="photos"><img v-for="url in selected.images" :key="url" :src="url" :alt="selected.title"></div>
-      <p class="price">¥{{selected.price}}</p><p>{{categoryName(selected.category_id)}} · {{labels[selected.condition_lvl]}} · {{selected.campus || '校内面交'}}</p>
+      <el-button v-if="me&&me.id!==selected.seller_id" :loading="savingFavorite" @click="toggleFavorite">{{favorite?'取消收藏':'收藏商品'}}</el-button>
+      <p class="price">¥{{selected.price}} <del v-if="Number(selected.original_price)>Number(selected.price)">原价 ¥{{selected.original_price}}</del></p><p>{{categoryName(selected.category_id)}} · {{labels[selected.condition_lvl]}} · {{selected.campus || '校内面交'}}</p>
       <p>{{selected.description || '卖家尚未添加描述'}}</p><p>卖家 {{selected.seller_nickname}} · 信用 {{selected.credit_score}}</p>
       <template v-if="selected.seller_id!==me?.id">
-        <div class="actions"><el-button @click="chat">联系卖家</el-button><el-button v-if="me" @click="report">举报商品</el-button></div>
+        <div class="actions"><el-button @click="chat">联系卖家</el-button></div>
         <el-form label-position="top" @submit.prevent="buy">
           <el-form-item label="面交地点">
             <el-input v-model="meet.meetPlace" maxlength="100" placeholder="选择推荐地点或自行填写"/>
@@ -468,3 +577,12 @@ onUnmounted(()=>{
     </template>
   </el-dialog>
 </template>
+
+<style scoped>
+.item-detail-title{display:block;overflow-wrap:anywhere}
+.report-item{position:absolute;top:2px;right:48px;display:grid;place-items:center;width:44px;height:44px;padding:0;border:0;border-radius:50%;background:transparent;color:#dc343c}
+.report-item svg{width:23px;height:23px;fill:currentColor}
+.report-item:hover{background:#fff1f1;color:#ba1f2a}
+.report-item:focus-visible{outline:2px solid currentColor;outline-offset:-4px}
+.report-item+.item-detail-title{padding-right:44px}
+</style>

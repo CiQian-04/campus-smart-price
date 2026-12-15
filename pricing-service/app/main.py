@@ -34,6 +34,8 @@ def load_models():
     if not manifest.exists():
         return None
     metadata = json.loads(manifest.read_text(encoding="utf-8"))
+    if metadata.get("target","price") not in {"price","retention_pct"}:
+        raise ValueError("无法识别的模型预测目标")
     gate = metadata.get("quality_gate", {})
     if not demo and (not gate.get("passed") or not gate.get("eligible_categories") or not metadata.get("training_sources", {}).get("real")):
         LOG.warning("event=pricing_manifest_not_approved")
@@ -147,13 +149,27 @@ def predict(r: QuoteInput, trace_id=""):
     if app.state.load_error:
         fallback_reason = "模型加载失败，已采用备用定价"
         service_error = "MODEL_LOAD_FAILED"
-    if current and (current[2] or r.category_id in current[0]["quality_gate"]["eligible_categories"]):
+    supported=False
+    if current:
+        metadata, _, demo = current
+        if demo:
+            categories=metadata.get("training_categories") or metadata.get("per_category_metrics",{})
+            supported=str(r.category_id) in categories
+        else:
+            supported=r.category_id in metadata["quality_gate"]["eligible_categories"]
+        if metadata.get("target")=="retention_pct" and r.original_price is None:
+            supported=False
+            fallback_reason="保值率模型需要原价，已按市场参考价估算"
+        elif not supported:
+            fallback_reason="该品类样本不足或模型评估未达标，已采用备用定价"
+    if current and supported:
         metadata, models, demo = current
         try:
             model_vector = dict(vector, used_months=0, used_ratio=0)
             comparisons = [list(dict(model_vector, condition_score=score).values()) for score in CONDITION]
             margin = float(metadata.get("calibration", {}).get("log_margin", 0))
-            interval = model_intervals(models, comparisons, [age_factor], margin)[0, grade]
+            scale=age_factor*(r.original_price/100 if metadata.get("target")=="retention_pct" else 1)
+            interval = model_intervals(models, comparisons, [scale], margin)[0, grade]
             contributions = models["point"].predict([comparisons[grade]], pred_contrib=True, num_threads=1)[0][:-1]
             ranked = sorted(zip(FEATURES, contributions), key=lambda entry: abs(entry[1]), reverse=True)
             reasons = [factor(LABELS[name], math.expm1(float(effect))) for name, effect in ranked if effect][:3]
@@ -162,7 +178,7 @@ def predict(r: QuoteInput, trace_id=""):
                            sample_size=metadata.get("sample_size", 0), metrics=metadata.get("metrics", {}),
                            model_audit={key: metadata[key] for key in ("dataset", "annotation_quality", "splits",
                                                                          "per_category_metrics", "quality_gate", "feature_version")}
-                                       | {"pricing_policy": PRICING_POLICY},
+                                       | {"pricing_policy": PRICING_POLICY,"target":metadata.get("target","price")},
                            demoModel=demo,
                            pricingContext=dict(context, usageReferenceMonths=0, usageAdjustment=age_factor - 1),
                            model_features=dict(audit_fields["model_features"], used_months=0, used_ratio=0))
@@ -170,8 +186,6 @@ def predict(r: QuoteInput, trace_id=""):
             LOG.exception("event=model_inference_failed traceId=%s version=%s category=%s", trace_id, metadata.get("version"), r.category_id)
             fallback_reason = "模型推理失败，已采用备用定价"
             service_error = "MODEL_INFERENCE_FAILED"
-    elif current:
-        fallback_reason = "该品类样本不足或模型评估未达标，已采用备用定价"
     reasons = [factor("成色折价", condition_ratio - 1)]
     reasons.append(factor("使用时长调整", adjustment))
     fallback = {"fallback_reason": fallback_reason, **audit_fields}

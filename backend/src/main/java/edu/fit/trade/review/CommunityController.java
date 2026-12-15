@@ -86,11 +86,11 @@ public class CommunityController {
 
     @GetMapping("/users/{id}/reviews")
     public ApiResponse<?> reviews(@PathVariable long id) {
-        return ApiResponse.ok(db.queryForList("SELECT id,score,content,is_default,created_at FROM t_review WHERE reviewee_id=? ORDER BY id DESC",id));
+        return ApiResponse.ok(db.queryForList("SELECT id,score,content,is_default,created_at,UNIX_TIMESTAMP(created_at) AS epoch FROM t_review WHERE reviewee_id=? ORDER BY id DESC",id));
     }
 
     @GetMapping({"/credit/logs","/users/me/credit-logs"})
     public ApiResponse<?> logs(@RequestHeader(value="Authorization",required=false) String auth) {
-        return ApiResponse.ok(db.queryForList("SELECT change_val,after_val,reason,created_at FROM t_credit_log WHERE user_id=? ORDER BY id DESC",sessions.require(auth).id()));
+        return ApiResponse.ok(db.queryForList("SELECT change_val,after_val,reason,created_at,UNIX_TIMESTAMP(created_at) AS created_epoch FROM t_credit_log WHERE user_id=? ORDER BY id DESC",sessions.require(auth).id()));
     }
 }

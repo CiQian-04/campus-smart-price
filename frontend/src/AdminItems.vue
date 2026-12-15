@@ -82,11 +82,12 @@ onUnmounted(()=>{listRequest++;});
     <template v-else>
       <p>共 {{total}} 件商品</p>
       <article v-for="item in rows" :key="item.id" class="row">
-        <div>
-          <strong>{{item.title}}</strong>
+        <div class="item-info">
+          <img v-if="item.cover" :src="item.cover" loading="lazy" :alt="item.title" referrerpolicy="no-referrer">
+          <div><strong>{{item.title}}</strong>
           <p>{{item.category_name ?? '未分类'}} · 卖家 {{item.seller_nickname ?? '已注销'}}
             <span v-if="item.seller_status===1">（已封禁）</span><span v-if="item.campus"> · {{item.campus}}</span>
-          </p>
+          </p></div>
         </div>
         <div>
           <el-tag :type="item.status===1?'success':'info'">{{item.status===1?'在售':'已售'}}</el-tag>
@@ -99,3 +100,7 @@ onUnmounted(()=>{listRequest++;});
     </template>
   </section>
 </template>
+<style scoped>
+.item-info{display:flex;align-items:center;gap:14px;min-width:0}
+.item-info img{width:68px;height:68px;object-fit:cover;border-radius:10px}
+</style>

@@ -1,0 +1,28 @@
+name: Campus regression
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      CAMPUS_SMOKE_URL: http://127.0.0.1:8080
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci && npm run build
+        working-directory: frontend
+      - run: docker compose --profile app up -d --build --wait
+      - name: Pricing tests
+        run: |
+          docker compose cp pricing-service/tests pricing:/app/tests
+          docker compose exec -T pricing python -m unittest discover -s tests
+      - run: python3 tests/smoke.py
+      - run: python3 tests/order_timers.py
+      - if: failure()
+        run: docker compose --profile app logs --tail=80 backend pricing
+      - if: always()
+        run: docker compose --profile app down --volumes

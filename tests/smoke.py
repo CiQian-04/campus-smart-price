@@ -32,7 +32,7 @@ def sql(statement):
     ], cwd=PROJECT, capture_output=True, check=True)
     return result.stdout.decode("utf-8").strip()
 
-def request(path, status=200, *, payload=None, token=None, method=None, multipart=None, binary=False, total=None):
+def request(path, status=200, *, payload=None, token=None, method=None, multipart=None, binary=False, total=None, more=None):
     headers = {}
     if token:
         headers["Authorization"] = "Bearer " + token["accessToken"]
@@ -62,6 +62,8 @@ def request(path, status=200, *, payload=None, token=None, method=None, multipar
     assert code in expected, f"{path}: HTTP {code}, expected {expected}, {body[:700]!r}"
     if total is not None:
         assert response_headers.get("X-Total-Count") == str(total), (path, response_headers.get("X-Total-Count"), total)
+    if more is not None:
+        assert response_headers.get("X-Has-More") == str(more).lower(), (path, response_headers.get("X-Has-More"), more)
     if binary and code == 200:
         assert response_headers.get_content_type() == "image/jpeg" and body.startswith(b"\xff\xd8"), path
         return body
@@ -115,6 +117,9 @@ def cleanup():
     conversations = f"SELECT id FROM t_conversation WHERE item_id IN ({items})"
     sql(f"""
         START TRANSACTION;
+        DELETE FROM t_notice WHERE user_id IN ({owned});
+        DELETE FROM t_saved_item WHERE user_id IN ({owned}) OR item_id IN ({items});
+        DELETE FROM t_order_case WHERE order_id IN ({orders});
         DELETE FROM t_message WHERE conversation_id IN ({conversations});
         DELETE FROM t_conversation WHERE item_id IN ({items});
         DELETE FROM t_review WHERE order_id IN ({orders});
@@ -157,7 +162,21 @@ def run():
     seller = register("S", "qq.com", True)
     buyer = register("B", "163.com")
     second = register("C", "gmail.com")
+    request("/users/me/overview",401)
+    profile = dict(nickname="  校园同学  ", campus="连江校区")
+    request("/users/me/profile",401,method="PUT",payload=profile)
+    for invalid in (dict(nickname="a"),dict(nickname="a"*13),dict(campus="东校区")):
+        request("/users/me/profile",400,method="PUT",token=second,payload={**profile,**invalid})
+    request("/users/me/profile",method="PUT",token=second,payload={**profile,"role":1,"auth_status":2})
+    saved = request("/users/me",token=second)
+    assert (saved["nickname"],saved["campus"],saved["role"],saved["auth_status"]) == ("校园同学","连江校区",0,0)
+    assert request("/users/me",token=buyer)["nickname"]=="TestB"
+    request("/users/me/profile",method="PUT",token=second,payload=dict(nickname="TestC",campus=""))
+    assert not request("/users/me",token=second)["campus"]
+    print("PASS profile editing, validation, ownership and protected fields")
     assert request("/admin/dashboard", 403, token=buyer) == (403, 60001)
+    request("/admin/dashboard", 401)
+    request("/admin/dashboard?days=8", 400, token=admin)
     request("/admin/items", 401)
     assert request("/admin/items", 403, token=buyer) == (403, 60001)
     request("/admin/order-conflicts", 401)
@@ -190,11 +209,46 @@ def run():
     item = publish(TAG, usedMonths=0, images=["/api/v1" + photo_path])
     assert any(i["id"] == item for i in request(f"/search/items?categoryId={CATEGORY}"))
     request(photo_path, binary=True)
+    saved_path = f"/users/me/saved/{item}"
+    assert request(saved_path,token=buyer,payload={}) is False
+    assert request(saved_path+"?favorite=true",token=buyer,payload={})
+    assert request("/users/me/saved?favorites=false",token=buyer)[0]["item_id"]==item
+    request("/users/me/visits",token=buyer,method="DELETE")
+    assert not request("/users/me/saved?favorites=false",token=buyer)
+    assert request("/users/me/saved?favorites=true",token=buyer)[0]["item_id"]==item
+    assert not request("/users/me/saved?favorites=true",token=second)
+    assert request("/users/me/quotes",token=seller)
+    notices=request("/users/me/notices",token=seller)
+    assert notices["unread"]>=2
+    request("/users/me/notices/read?id="+str(notices["rows"][0]["id"])+"&all=true",token=seller,payload={})
+    assert not request("/users/me/notices",token=seller)["unread"]
+    print("PASS saved items, history clearance, quotes, notifications and isolation")
     conversation = request("/conversations", token=buyer, payload={"itemId": item})["id"]
     request(f"/conversations/{conversation}/messages", token=buyer, payload={"content": "Is the item available?"})
     request(f"/conversations/{conversation}/messages", 403, token=second)
     assert len(request(f"/conversations/{conversation}/messages", token=seller)) == 1
     print("PASS estimate validation, quote ownership, listing moderation, category search, photos and messaging")
+    thread = f"/conversations/{conversation}/messages"
+    values = ",".join(f"({conversation},{buyer['userId']},'Line {n}')" for n in range(1,106))
+    sql("INSERT INTO t_message(conversation_id,sender_id,content) VALUES"+values)
+    def unread():
+        return next(c["unread"] for c in request("/conversations",token=seller) if c["id"]==conversation)
+    assert unread()==105
+    assert request("/users/me/overview",token=seller)==dict(pending=0,meeting=0,selling=1,unread=105)
+    latest=request(thread,token=seller,more=True)
+    assert all(row["sent_epoch"] > 0 for row in latest)
+    assert len(latest)==50 and latest[-1]["content"]=="Line 105" and unread()==55
+    previous=request(thread+"?before="+str(latest[0]["id"]),token=seller,more=True)
+    assert len(previous)==50 and unread()==5
+    start=request(thread+"?before="+str(previous[0]["id"]),token=seller,more=False)
+    assert len(start)==6 and unread()==0
+    assert [m["content"] for m in (start+previous+latest)[1:]]==[f"Line {i}" for i in range(1,106)]
+    assert request(thread+"?after="+str(start[-1]["id"]),token=seller,more=True)==previous
+    assert request(thread+"?after="+str(previous[-1]["id"]),token=seller,more=False)==latest
+    assert not request(thread+"?after="+str(latest[-1]["id"]),token=seller,more=False)
+    request(thread+"?after=1&before=2",400,token=seller)
+    request(thread+"?after=1",403,token=second)
+    print("PASS chat history cursors, unread counts, chronological order and access control")
     tomorrow = (datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8))) + datetime.timedelta(days=1))
     order_input = dict(itemId=item, meetPlace=MEETING, meetTime=tomorrow.strftime("%Y-%m-%dT%H:%M"), requestId=TAG)
     participants = [buyer, second]
@@ -207,11 +261,21 @@ def run():
     winner, created = next((p, r) for p, r in purchases if isinstance(r, dict))
     outsider = next(p for p in participants if p != winner)
     order = created["orderId"]
+    order_search = "/orders/mine?status=10&role=seller&q="
+    assert request(order_search+TAG,token=seller,total=1)[0]["id"]==order
+    assert request(order_search+created["orderNo"],token=seller,total=1)[0]["id"]==order
+    assert request(f"/orders/mine?role=seller&itemId={item}",token=seller,total=1)[0]["id"]==order
+    assert not request(f"/orders/mine?itemId={item}",token=outsider,total=0)
+    assert not request(order_search+TAG,token=winner,total=0)
+    request(order_search+"a"*81,400,token=seller)
+    assert request("/users/me/overview",token=winner)["pending"]==1
+    assert request("/users/me/overview",token=outsider)["pending"]==0
     assert request("/orders", token=winner, payload=order_input)["orderId"] == order
     request("/orders", 409, token=winner, payload={**order_input, "meetPlace": "different"})
     request(f"/orders/{order}", 403, token=outsider)
     request(f"/orders/{order}/confirm", 403, token=winner, payload={})
     assert request(f"/orders/{order}/confirm", token=seller, payload={})["status"] == 20
+    assert request("/users/me/overview",token=seller)==dict(pending=0,meeting=1,selling=0,unread=0)
     request(f"/orders/{order}/cancel", token=seller, payload={})
     request(f"/orders/{order}/finish", 409, token=winner, payload={})
     request(f"/orders/{order}/cancel", token=winner, payload={"accept":False})
@@ -345,6 +409,28 @@ def run():
         assert today == yesterday + 1, (yesterday, today)
     record_check("admin dashboard counts completion time across China midnight", china_trade_day)
 
+    def dashboard_periods():
+        for days in (7,14,30):
+            board = request(f"/admin/dashboard?days={days}", token=admin)
+            trend = board["trend"]
+            assert len(trend) == board["days"] == days
+            assert board["dealsToday"] == trend[-1]["values"]["deals"]
+            china = datetime.timezone(datetime.timedelta(hours=8))
+            today = datetime.datetime.fromtimestamp(board["updatedAt"],china).date()
+            for i,row in enumerate(trend):
+                expected = today - datetime.timedelta(days=days-i-1)
+                assert row["date"] == expected.isoformat()
+                assert row["previousDate"] == (expected-datetime.timedelta(days=days)).isoformat()
+            for group,field in (("current","values"),("previous","previous")):
+                for key,total in board[group].items():
+                    assert round(sum(row[field][key] for row in trend),2) == total, (group,key)
+            assert sum(s["total"] for s in board["sources"]) == board["current"]["quotes"]
+            assert sum(c["deals"] for c in board["categories"]) == board["current"]["deals"]
+            assert round(sum(c["amount"] for c in board["categories"]),2) == board["current"]["amount"]
+            own = next(c for c in board["categories"] if c["name"] == TAG)
+            assert (own["amount"],own["deals"]) == (100071,2)
+    record_check("dashboard daily totals, previous period, categories and pricing sources",dashboard_periods)
+
     def check_condition_prices():
         title = TAG + " ThinkPad"
         for grade, price in ((1, 500), (2, 1000)):
@@ -389,8 +475,64 @@ def run():
     owned = [i for p in range(1,(before+21+11)//12+1)
              for i in request(f"/items/mine?page={p}",token=seller,total=before+21)]
     assert len({i["id"] for i in owned}) == before+21 and all(i["status"]!=7 for i in owned)
+    mine_search = "/items/mine?status=1&q="+TAG+"paging"
+    hits = [r for page in (1,2) for r in request(mine_search+f"&page={page}",token=seller,total=21)]
+    assert len({r["id"] for r in hits})==21
+    assert not request(mine_search,token=buyer,total=0)
+    assert not request("/items/mine?status=0&q="+TAG+"paging",token=seller,total=0)
+    request("/items/mine?status=7",400,token=seller)
+    print("PASS seller item and order searches, paging, roles and status filters")
     assert not request("/items/mine",token=buyer,total=0)
     print("PASS preserved photos in price features, deleted listings excluded, pagination, sorting and invalid filters")
+
+    for cancel in (False,True):
+        test_item = publish(TAG+" arbitration")
+        test_order=request("/orders",token=buyer,payload={**order_input,"itemId":test_item,"requestId":uuid.uuid4().hex})["orderId"]
+        url=f"/orders/{test_order}"
+        request(url+"/confirm",token=seller,payload={})
+        request(url+"/appeal",403,token=second,payload={"reason":"test"})
+        request(url+"/appeal",token=buyer,payload={"reason":"test"})
+        request(url+"/finish",409,token=buyer,payload={})
+        request("/orders/cases",403,token=buyer)
+        case=next(row for row in request("/orders/cases",token=admin) if row["order_id"]==test_order)
+        decision=dict(caseId=case["id"],cancel=cancel,remark="checked")
+        request(url+"/resolve",403,token=buyer,payload=decision)
+        request(url+"/resolve",token=admin,payload=decision)
+        request(url+"/resolve",409,token=admin,payload=decision)
+        assert request(url,token=buyer)["status"]==(40 if cancel else 20)
+        assert sql(f"SELECT status FROM t_item WHERE id={test_item}")==("1" if cancel else "2")
+    print("PASS order arbitration, locking, resolution and repeat handling")
+    tracking=publish(TAG+" watch",price=90,originalPrice=120)
+    link=f"/users/me/saved/{tracking}?favorite="
+    for user in (buyer,second,admin):
+        request(link+"true",token=user,payload={})
+    request(link+"false",token=admin,payload={})
+    def alerts(user):
+        return [n for n in request("/users/me/notices",token=user)["rows"]
+                if n["target"]=="favorites" and TAG+" watch" in n["content"]]
+    def tracked():
+        return next(r for r in request("/users/me/saved?favorites=true",token=second) if r["item_id"]==tracking)
+    for price,approved,count,previous in [(75,False,0,90),(80,True,1,90),(80,True,1,80)]:
+        request(f"/items/{tracking}",token=seller,method="PUT",
+                payload={**fields,"title":TAG+" watch","price":price,"originalPrice":120})
+        assert tracked()["price"]==previous
+        request(f"/admin/items/{tracking}/audit",token=admin,payload={"approved":approved,"reason":"QA"})
+        assert len(alerts(second))==count and not alerts(admin)
+    request(link+"true",token=second,payload={})
+    assert tracked()["saved_price"]==90 and tracked()["price"]==80
+    oid=request("/orders",token=buyer,payload={**order_input,"itemId":tracking,"requestId":uuid.uuid4().hex})["orderId"]
+    request(f"/orders/{oid}/confirm",token=seller,payload={})
+    for _ in range(2):
+        request(f"/orders/{oid}/finish",token=buyer,payload={})
+    assert len(alerts(second))==2 and len(alerts(buyer))==1 and not alerts(admin)
+    assert tracked()["status"]==3
+    print("PASS favorite price snapshot, moderation, unsubscribe and sold notice deduplication")
+    change=dict(current=PASSWORD,replacement=uuid.uuid4().hex)
+    request("/users/me/password",400,token=second,method="PUT",payload={**change,"current":"bad"})
+    request("/users/me/password",token=second,method="PUT",payload=change)
+    request("/users/me",401,token=second)
+    SESSIONS.append(request("/auth/login",payload=dict(studentNo=TAG+"C",password=change["replacement"])))
+    print("PASS password change and session revocation")
 
 
 if __name__ == "__main__":

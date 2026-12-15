@@ -12,7 +12,7 @@ import pandas as pd
 from pydantic import ValidationError
 
 from app.features import (CONDITION, FEATURES, FEATURE_VERSION, PRICING_POLICY, QuoteInput,
-                          cap_at_original_price, features, model_intervals, usage_factor)
+                          baseline, cap_at_original_price, features, model_intervals, usage_factor)
 from app.quality import THRESHOLDS, rejection_reasons
 
 ALIASES = {"真实成交": "real", "问卷": "survey", "模拟": "synthetic"}
@@ -73,9 +73,9 @@ def clean(path, dataset_version):
             continue
         if unique_key:
             seen.add(unique_key)
-        clean_rows.append((published, source, quote.category_id, price))
+        clean_rows.append((published, source, quote.category_id, price, round(baseline(quote),2)))
         x.append(features(quote))
-    clean_data = pd.DataFrame(clean_rows, columns=["date", "source", "category", "price"])
+    clean_data = pd.DataFrame(clean_rows, columns=["date", "source", "category", "price", "baseline"])
     order = clean_data.sort_values("date", kind="stable").index
     clean_data = clean_data.loc[order].reset_index(drop=True)
     x = pd.DataFrame(x, columns=FEATURES).loc[order].reset_index(drop=True)
@@ -133,12 +133,13 @@ def fit_models(x, y, weights, masks):
     return models
 
 
-def predict(models, x, log_margin=0.0):
+def predict(models, x, log_margin=0.0, retention=False):
     comparisons = x.loc[x.index.repeat(len(CONDITION))].assign(
         condition_score=np.tile(CONDITION, len(x)), used_months=0, used_ratio=0)
     grade = x["condition_score"].map({score: i for i, score in enumerate(CONDITION)}).to_numpy()
     factors = age_factors(x)
-    intervals = model_intervals(models, comparisons, factors, log_margin)[np.arange(len(x)), grade]
+    scale = factors * (x["original_price"].to_numpy()/100 if retention else 1)
+    intervals = model_intervals(models, comparisons, scale, log_margin)[np.arange(len(x)), grade]
     originals = x["original_price"].where(x["original_price_missing"] == 0)
     return np.asarray([cap_at_original_price(prices, None if pd.isna(original) else original, factor)
                        for prices, original, factor in zip(intervals, originals, factors)])
@@ -157,6 +158,14 @@ def evaluate(values, actual):
     return {"count": len(actual), "mae": float(error.mean()), "rmse": float(np.sqrt(np.mean(error**2))),
             "mape": float((error/actual).mean()), "picp": float(((actual>=low)&(actual<=high)).mean()),
             "avg_width": float(width.mean()), "avg_relative_width": float((width/actual).mean())}
+
+
+def compare_baseline(values, test):
+    actual=test.price.to_numpy()
+    metrics=evaluate(values,actual)
+    error=np.abs(actual-test.baseline.to_numpy())
+    metrics.update(baseline_mape=float((error/actual).mean()),baseline_mae=float(error.mean()))
+    return metrics
 
 
 def annotation_quality(path):
@@ -191,6 +200,7 @@ def main():
     parser.add_argument("--out", type=Path, default=Path("models"))
     parser.add_argument("--dataset-version")
     parser.add_argument("--annotation-report", type=Path)
+    parser.add_argument("--retention", action="store_true", help="按原价百分比建模，要求每条样本均含原价")
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--activate", action="store_true")
     action.add_argument("--activate-demo", action="store_true")
@@ -199,7 +209,10 @@ def main():
     annotation = annotation_quality(args.annotation_report)
     masks = split(data)
     y = np.log1p(data.price.to_numpy())
-    unused_reference_target = np.log1p(data.price.to_numpy() / age_factors(x))
+    if args.retention and x.original_price_missing.any():
+        raise ValueError("保值率训练需要原价")
+    scale=age_factors(x)*(x.original_price.to_numpy()/100 if args.retention else 1)
+    unused_reference_target = np.log1p(data.price.to_numpy() / scale)
     models = fit_models(x,unused_reference_target,data.source.map(WEIGHTS).to_numpy(),masks)
 
     calibration = masks["calibration"]
@@ -210,7 +223,7 @@ def main():
     calibration_count = int(calibration.sum())
     margin = 0.0
     if calibration_count >= 9:
-        ranges = predict(models,x.loc[calibration])
+        ranges = predict(models,x.loc[calibration],retention=args.retention)
         residuals = np.maximum.reduce([np.log1p(ranges[:, 0])-y[calibration],
                                        y[calibration]-np.log1p(ranges[:, 2]),np.zeros(calibration_count)])
         rank = min(calibration_count, math.ceil((calibration_count+1)*THRESHOLDS["picp_min"]))
@@ -218,14 +231,14 @@ def main():
 
     # First use of the final holdout, after fitting, early stopping and calibration.
     test = data.loc[masks["test"]].reset_index(drop=True)
-    uncalibrated_test = predict(models,x.loc[masks["test"]])
-    values = predict(models,x.loc[masks["test"]],margin) if margin else uncalibrated_test
-    metrics = evaluate(values,test.price.to_numpy())
+    uncalibrated_test = predict(models,x.loc[masks["test"]],retention=args.retention)
+    values = predict(models,x.loc[masks["test"]],margin,args.retention) if margin else uncalibrated_test
+    metrics = compare_baseline(values,test)
     metrics["uncalibrated_picp"] = evaluate(uncalibrated_test,test.price.to_numpy())["picp"]
     per_category = {}
     for category in sorted(test.category.unique()):
         selected = (test.category==category).to_numpy()
-        per_category[str(category)] = evaluate(values[selected],test.price.to_numpy()[selected])
+        per_category[str(category)] = compare_baseline(values[selected],test.loc[selected])
     gate = production_gate(data.loc[masks["train"]],test,values,annotation)
 
     out = args.out
@@ -233,7 +246,8 @@ def main():
     now = datetime.now(timezone.utc)
     version = now.strftime("v%Y%m%d-%H%M%S-%f")
     manifest = {"version":version,"trained_at":now.isoformat(),"features":FEATURES,"feature_version":FEATURE_VERSION,
-                "pricing_policy":PRICING_POLICY,
+                "pricing_policy":PRICING_POLICY,"target":"retention_pct" if args.retention else "price",
+                "training_categories":counts(data.category[masks["train"]]),
                 "dataset":lineage,"annotation_quality":annotation,"sample_size":int(masks["train"].sum()),
                 "training_sources":counts(data.source[masks["train"]]),"splits":describe_splits(data,masks),
                 "metrics":metrics,"per_category_metrics":per_category,"quality_gate":gate,

@@ -16,5 +16,7 @@ public class CreditService {
         db.update("UPDATE t_user SET credit_score=? WHERE id=?",after,id);
         db.update("INSERT INTO t_credit_log(user_id,change_val,after_val,reason,biz_type,biz_id) VALUES(?,?,?,?,?,?)",
                 id,after-before,after,reason,type,reference);
+        if(after!=before) db.update("INSERT INTO t_notice(user_id,target,content) VALUES(?,'profile',?)",
+                id,reason+" · 信用分 "+before+" → "+after);
     }
 }

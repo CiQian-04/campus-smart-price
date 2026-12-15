@@ -35,7 +35,13 @@ Set-ExecutionPolicy -Scope Process Bypass
      docker compose exec -T mysql mysql --default-character-set=utf8mb4 -uroot -proot_dev campus_trade
    Get-Content -Raw -Encoding utf8 infra/mysql/007_order_conflicts.sql |
      docker compose exec -T mysql mysql --default-character-set=utf8mb4 -uroot -proot_dev campus_trade
+   Get-Content -Raw -Encoding utf8 infra/mysql/008_services.sql |
+     docker compose exec -T mysql mysql --default-character-set=utf8mb4 -uroot -proot_dev campus_trade
+   Get-Content -Raw -Encoding utf8 infra/mysql/009_favorite_prices.sql |
+     docker compose exec -T mysql mysql --default-character-set=utf8mb4 -uroot -proot_dev campus_trade
    ```
+
+   已有数据库请先备份，再按编号补齐缺少的脚本。008 创建仲裁、通知和收藏等表，009 为收藏增加价格记录。已执行 008 的数据库只需执行 009，然后启动新后端。旧收藏的收藏时价格留空，在售和预订商品的当前价格用于后续降价判断。
 
 3. 在 `pricing-service` 目录创建虚拟环境并启动定价服务。
 
@@ -85,11 +91,24 @@ Set-ExecutionPolicy -Scope Process Bypass
 
 ```powershell
 .\.venv\Scripts\python.exe demo_data.py
-.\.venv\Scripts\python.exe train.py --data data/demo-deals.csv --out models/demo --activate-demo
+.\.venv\Scripts\python.exe train.py --data data/campus-v2.csv --dataset-version campus-synthetic-v2 --retention --out models/demo --activate-demo
 $env:PRICING_MODEL_DIR='models/demo'
 $env:PRICING_ALLOW_DEMO_MODEL='1'
 .\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8001
 ```
+
+演示模型单独保存在 `pricing-service/models/demo`。若希望本地 `start-dev.ps1` 下次继续启用它，在 `pricing-service` 下运行 `New-Item -ItemType File models/demo/.enabled -Force`。显式设置 `PRICING_ALLOW_DEMO_MODEL=0` 可禁用演示。保值率模型按每百元原价预测未使用时的价值，再按品类、月数折旧。未提供原价或没有对应品类样本时使用原有备用估价逻辑。
+
+### 可选的本地集市演示数据
+
+仅用于本项目独立的 Docker Compose 开发库。先确认 MySQL、Redis 正常且 `http://127.0.0.1:8001/health` 返回 `demoModel=true`，再在另一个终端的 `pricing-service` 目录运行以下命令。
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install bcrypt
+.\.venv\Scripts\python.exe seed_market.py
+```
+
+导入脚本新增 4 个普通演示账号、20 件在售和 60 件已售商品，包含本地 AI 示意图、模拟订单、状态日志、估价记录和反馈。账号名为 `campusdemo20` 至 `campusdemo23`，前两位为卖家。可在首次运行前通过环境变量 `CAMPUS_DEMO_PASSWORD` 指定本地演示密码，否则使用随机密码。账号已存在时不重复导入。看板单列本期模拟成交数，估价效果报表排除这些反馈。离线训练使用独立生成的 CSV，不从看板反复抽取模型自己的报价。
 
 同一学号和 IP 在一分钟内允许 10 次失败登录。独立估价接口每位用户每小时最多调用 20 次。
 

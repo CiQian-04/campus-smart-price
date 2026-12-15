@@ -37,8 +37,13 @@ public class PricingService {
     private static final String FEATURE_VERSION="campus-price-v2";
     private static final String ELIGIBLE_TRADE="""
             o.status=30 AND o.deal_price>0 AND NOT EXISTS (
-                SELECT 1 FROM t_price_feedback f WHERE f.order_id=o.id AND f.feedback_state='anomalous'
+                SELECT 1 FROM t_price_feedback f WHERE f.order_id=o.id
+                AND (f.feedback_state='anomalous' OR (NOT ? AND f.feedback_state='synthetic'))
             )
+            """;
+    private static final String INCLUDED_ITEM="""
+            (? OR NOT EXISTS (SELECT 1 FROM t_price_quote q WHERE q.item_id=i.id
+                AND JSON_UNQUOTE(JSON_EXTRACT(q.feature_json,'$.sample_source'))='synthetic'))
             """;
     private static final org.slf4j.Logger LOG=LoggerFactory.getLogger(PricingService.class);
     private volatile String pricingGeneration = "offline";
@@ -59,6 +64,7 @@ public class PricingService {
             var health=http.get().uri(url+"/health").retrieve().body(new ParameterizedTypeReference<Map<String,Object>>(){});
             String state=health==null?"offline":Objects.toString(health.get("modelStatus"),"baseline");
             if(health!=null && !"offline".equals(state)) state+=":"+Objects.toString(health.get("modelVersion"),"baseline");
+            if(health!=null && Boolean.TRUE.equals(health.get("demoModel"))) state+=":demo";
             if(!pricingGeneration.equals(state) && state.startsWith("load_error")) {
                 metrics.fault("model_load_error");
                 LOG.error("event=pricing_model_load_error");
@@ -87,11 +93,13 @@ public class PricingService {
         Double original=price(read(raw,"original_price","originalPrice",null));
         if (db.queryForObject("SELECT COUNT(*) FROM t_category WHERE id=?",Integer.class,category)==0)
             throw new ApiException(HttpStatus.NOT_FOUND,40003,"估价品类不存在");
-        Map<String,Object> facts=new LinkedHashMap<>(market(category));
+        String generation=pricingGeneration;
+        boolean demo=generation.endsWith(":demo");
+        Map<String,Object> facts=new LinkedHashMap<>(market(category,demo));
         facts.put("cat_onsale_cnt",db.queryForObject("""
                 SELECT COUNT(*) FROM t_item i JOIN t_user u ON u.id=i.seller_id
-                WHERE i.category_id=? AND i.status=1 AND u.status=0
-                """,Integer.class,category));
+                WHERE i.category_id=? AND i.status=1 AND u.status=0 AND %s
+                """.formatted(INCLUDED_ITEM),Integer.class,category,demo));
         Double median=number(facts.get("category_median"));
         if (original==null && median==null) throw invalid("请填写原价，该品类没有可用的成交中位数");
         double referenceMonths=original==null?((Number)facts.getOrDefault("category_median_used_months",0)).doubleValue():0;
@@ -119,13 +127,13 @@ public class PricingService {
                       ) END price
                     FROM t_item i JOIN t_user u ON u.id=i.seller_id
                     WHERE i.category_id=? AND (i.status=3 OR (i.status=1 AND u.status=0))
-                    AND i.id<>? AND i.condition_lvl BETWEEN 1 AND 5
+                    AND i.id<>? AND i.condition_lvl BETWEEN 1 AND 5 AND %s
                 ) recent
                 WHERE price>0 ORDER BY updated_at DESC,item_id DESC LIMIT 60
-                """.formatted(ELIGIBLE_TRADE),category,itemId);
+                """.formatted(ELIGIBLE_TRADE,INCLUDED_ITEM),demo,category,itemId,demo);
         feature.put("candidates",candidates);
 
-        String key="price:quote:v8:"+pricingGeneration+":"+UUID.nameUUIDFromBytes(encode(feature).getBytes(StandardCharsets.UTF_8));
+        String key="price:quote:v9:"+generation+":"+UUID.nameUUIDFromBytes(encode(feature).getBytes(StandardCharsets.UTF_8));
         Map<String,Object> result=null;
         try {
             String cached=redis.opsForValue().get(key);
@@ -177,7 +185,10 @@ public class PricingService {
             metrics.fault(reason);
             LOG.warn("event=pricing_model_fault reason={} source={}",reason,source);
         }
-        return new Quote(snapshot,result);
+        var enriched=new LinkedHashMap<>(result);
+        enriched.put("categoryDeals30d",facts.get("cat_deal_cnt_30d"));
+        enriched.put("demoMarket",demo);
+        return new Quote(snapshot,enriched);
     }
 
     private Map<String,Object> capAtOriginalPrice(Map<String,Object> result,Double original) {
@@ -220,12 +231,12 @@ public class PricingService {
         return "price:market:revision:"+category;
     }
 
-    private Map<String,Object> market(long category) {
+    private Map<String,Object> market(long category,boolean demo) {
         String key=null;
         try {
             String revision=redis.opsForValue().get(marketRevisionKey(category));
             // Reads in flight when a trade commits can only refill their previous revision.
-            key="price:market:v5:"+category+":"+Objects.toString(revision,"initial");
+            key="price:market:v6:"+demo+":"+category+":"+Objects.toString(revision,"initial");
             String cached=redis.opsForValue().get(key);
             if(cached!=null) return json.readValue(cached,new TypeReference<>(){});
         } catch(Exception e) { LOG.warn("读取品类统计缓存失败",e); }
@@ -233,7 +244,7 @@ public class PricingService {
                 SELECT o.deal_price,i.used_months FROM t_order o JOIN t_item i ON i.id=o.item_id
                 WHERE %s AND i.category_id=? AND COALESCE(o.finished_at,o.updated_at)>=NOW()-INTERVAL 90 DAY
                 ORDER BY o.deal_price
-                """.formatted(ELIGIBLE_TRADE),category);
+                """.formatted(ELIGIBLE_TRADE),demo,category);
         Map<String,Object> stats=new LinkedHashMap<>();
         if(!values.isEmpty()) {
             var prices=values.stream().map(row->(BigDecimal)row.get("deal_price")).toList();
@@ -247,7 +258,7 @@ public class PricingService {
         stats.put("cat_deal_cnt_30d",db.queryForObject("""
                 SELECT COUNT(*) FROM t_order o JOIN t_item i ON i.id=o.item_id WHERE i.category_id=? AND %s
                 AND COALESCE(o.finished_at,o.updated_at)>=NOW()-INTERVAL 30 DAY
-                """.formatted(ELIGIBLE_TRADE),Integer.class,category));
+                """.formatted(ELIGIBLE_TRADE),Integer.class,category,demo));
         if(key!=null) {
             try { redis.opsForValue().set(key,encode(stats),Duration.ofHours(1)); }
             catch (RuntimeException e) { LOG.warn("写入品类统计缓存失败",e); }

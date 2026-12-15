@@ -131,9 +131,23 @@ public class ItemController {
     @GetMapping("/items/mine")
     @Transactional(readOnly=true)
     public ResponseEntity<ApiResponse<?>> mine(@RequestHeader(value=AUTH,required=false) String auth,
+                               @RequestParam(required=false) Integer status,
+                               @RequestParam(defaultValue="") String q,
                                @RequestParam(defaultValue="1") int page) {
-        return itemPage("", " WHERE i.seller_id=? AND i.status<>7",new ArrayList<>(List.of(sessions.require(auth).id())),
-                "i.updated_at DESC,i.id DESC",page,12);
+        var args=new ArrayList<Object>();
+        args.add(sessions.require(auth).id());
+        String filter=" WHERE i.seller_id=? AND i.status<>7";
+        if(status!=null) {
+            if(status<0 || status>6) throw new ApiException("商品状态无效");
+            filter+=" AND i.status=?";
+            args.add(status);
+        }
+        if(q.length()>80) throw new ApiException("搜索关键词最多 80 字");
+        if(!q.isBlank()) {
+            filter+=" AND LOCATE(?,i.title)>0";
+            args.add(q.strip());
+        }
+        return itemPage("",filter,args,"i.updated_at DESC,i.id DESC",page,12);
     }
 
     @GetMapping("/items/{id}")

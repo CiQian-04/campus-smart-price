@@ -40,7 +40,7 @@ onUnmounted(()=>window.removeEventListener('session-expired',expired));
 
 <template>
   <div class="admin-shell">
-    <header class="admin-topbar"><a class="admin-brand" href="/">拾集 · 管理控制台</a>
+    <header class="admin-topbar"><a class="admin-brand" href="/">拾集 · <span>管理控制台</span></a>
       <div v-if="me" class="admin-account"><span>{{me.nickname}} · 管理员</span><el-button text @click="logout">退出</el-button></div>
     </header>
     <main class="admin-main">
@@ -55,10 +55,7 @@ onUnmounted(()=>window.removeEventListener('session-expired',expired));
         </el-form>
         <a href="/">返回校园集市</a>
       </section>
-      <template v-else>
-        <div class="admin-heading"><div><small>ADMINISTRATION</small><h1>管理控制台</h1><p>审核校园交易、维护社区秩序并查看定价质量。</p></div></div>
-        <Admin :me="me" />
-      </template>
+      <Admin v-else :me="me" />
     </main>
   </div>
 </template>
