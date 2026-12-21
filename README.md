@@ -1,6 +1,61 @@
-# 校园二手智能定价交易系统
+# 校园二手交易平台 · 智能估价与校内面交
 
-## Windows 一键启动（开发演示）
+**一把原价 259 元、用了半年的机械键盘，挂多少钱合适？**
+
+卖家填入原价、使用时长和成色，就能看到建议价、参考区间、折旧曲线和相似商品。卖家可以拖动滑块调整标价，买家也能看到这件商品的标价与参考区间相差多少。
+
+这是一个面向高校学生的**全栈毕业设计**，包含学生端、独立管理端和机器学习估价服务。平台支持从发布闲置到预约面交、确认收货和互评的完整流程，款项由双方线下结算。
+
+[功能验收清单](docs/SPEC-CHECKLIST.md) · [模型评估结果](#估价效果如何) · [核心代码](#技术与实现) · [本地运行](#本地运行)
+
+## 谁会使用这个平台
+
+| 角色 | 可以完成的任务 |
+| --- | --- |
+| 卖家 | 完成校园认证，上传照片，查看估价报告，自主定价，跟踪改价历史 |
+| 买家 | 按校区、品类和预算筛选，查看个性化推荐，收藏并接收降价提醒，实时聊天约定面交 |
+| 管理员 | 在独立后台审核身份和商品，处理举报与交易纠纷，查看异常价格、成交趋势和模型误差，导出报表 |
+
+## 项目解决了哪些难题
+
+**同一件商品，两个人同时下单怎么办？**
+
+系统在创建订单前锁定商品并检查在售状态，只有一位买家能预订成功。遇到网络超时，买家重复提交同一请求会得到原订单，避免重复下单。
+
+**冷门商品缺少历史数据，卖家还能发布吗？**
+
+系统可参考上级品类的模型和相似商品。数据不足或估价服务暂时不可用时，页面会标明参考价来源，卖家仍可自行定价并提交审核。
+
+**成交后，怎么判断之前的报价准不准？**
+
+订单完成时，系统将成交价与当时的估价关联。管理员可以按品类查看误差，识别持续高估或低估的情况。模拟成交与真实交易分开统计。
+
+## 估价效果如何
+
+在 **1,830 条合成测试样本**上，LightGBM 模型将平均绝对百分比误差从规则估价的 **17.06% 降至 8.03%**。
+
+| 指标 | 演示模型结果 | 如何理解 |
+| --- | ---: | --- |
+| 平均绝对误差 | 13.67 元 | 预测价与模拟成交价平均相差约 14 元 |
+| 参考区间覆盖率 | 80.60% | 约八成模拟成交价落在系统给出的区间内 |
+
+样本覆盖教材、数码、生活用品、运动户外和家具，按时间划分训练、验证、校准和测试集。百分比误差剔除了 1 条低于 5 元的样本。以上结果用于验证算法方案，真实市场表现仍需实际成交数据检验。[查看实验方法和结果](docs/SPEC-CHECKLIST.md#训练与复现)
+
+## 技术与实现
+
+| 模块 | 技术 | 代表性代码 |
+| --- | --- | --- |
+| 学生端与管理端 | Vue 3、Element Plus、Vite | [估价报告](frontend/src/PriceReport.vue) · [个性化推荐](frontend/src/Recommendations.vue) · [模型分析](frontend/src/ModelEvaluation.vue) |
+| 交易服务 | Java 17、Spring Boot、MySQL、Redis、WebSocket | [并发下单与交易仲裁](backend/src/main/java/edu/fit/trade/trade/OrderController.java) · [实时聊天](backend/src/main/java/edu/fit/trade/trade/ChatSocket.java) |
+| 估价服务 | Python、FastAPI、LightGBM | [模型训练](pricing-service/train.py) · [在线预测](pricing-service/app/main.py) · [版本切换](pricing-service/switch_version.py) |
+
+[业务回归测试](tests/smoke.py)覆盖注册认证、商品发布、聊天、并发下单、成交反馈和评价。[定时任务测试](tests/order_timers.py)验证面交提醒和超时仲裁。更多细节见[自测记录](docs/SELF-TEST.md)和[接口文档](docs/API.md)。
+
+## 本地运行
+
+首次运行建议准备 JDK 17、Maven 3.9、Node.js 20、Python 3.12 和 Docker Desktop。下方地址仅在本机启动后可用。
+
+### Windows 一键启动
 
 在项目根目录打开 PowerShell，运行：
 
@@ -15,7 +70,10 @@ Set-ExecutionPolicy -Scope Process Bypass
 
 后端启动会查找 `PATH` 或 `MAVEN_HOME` 中的 Maven。没有 Maven 时，脚本会用 Java 启动已有的 `backend/target/campus-trade-1.0.0.jar`。如果修改过后端源码，请重新构建 JAR 以使用最新代码。
 
-## Windows 本地启动
+<details>
+<summary>手动启动、数据库迁移与端口配置</summary>
+
+### Windows 手动启动
 
 使用 JDK 17、Maven 3.9、Node.js 20、Python 3.12 和 Docker Desktop。定价服务与训练已在 Python 3.12 上运行验证。
 
@@ -66,7 +124,9 @@ Set-ExecutionPolicy -Scope Process Bypass
 
 也可以用 `docker compose --profile app up -d --build` 启动数据库、Redis、后端和定价服务，再单独启动前端。旧数据库仍需先执行第 2 步。
 
-## 本地回归测试
+</details>
+
+### 本地回归测试
 
 启动本地 Compose MySQL、Redis、定价服务、后端和前端后，在项目根目录用 Python 运行 `python tests/smoke.py`。脚本只依赖 Python 标准库和 Docker Compose，会清理本次创建的临时业务数据。测试范围、本次结果和后续优化见 [自测记录](docs/SELF-TEST.md)。
 
@@ -78,7 +138,7 @@ Set-ExecutionPolicy -Scope Process Bypass
    UPDATE t_user SET role=1 WHERE student_no='管理员学号';
    ```
 
-2. 注册支持校园邮箱和通用邮箱，校园身份审核以学生证为依据。卖家可在注册时勾选「同时申请校园认证」，也可登录后在个人中心提交照片。管理员可点击顶部「后台管理」，也可在站点地址后加上 `/#admin`。登录后在「认证审核」查看学生证并通过或驳回。
+2. 注册支持校园邮箱和通用邮箱，校园身份审核以学生证为依据。卖家可在注册时勾选「同时申请校园认证」，也可登录后在个人中心提交照片。管理员从 `/admin` 进入独立后台。登录后在「认证审核」查看学生证并通过或驳回。
 3. 填写商品信息，可先查看估价，并上传最多 6 张商品照片。商品提交后进入待审核，由管理员在「商品审核」上架。
 4. 买家可选马尾或连江校区的学生服务中心、快递站或食堂正门，也可自行填写地址。卖家确认订单，买家确认收货。订单完成后 7 天内双方可评价，逾期由系统记为默认好评。成交价和估价区间写入 `t_price_feedback`。
 5. 待确认订单可直接取消。待面交订单需由另一方接受取消请求。超过 24 小时未确认的订单会自动关闭，商品恢复在售。
@@ -89,11 +149,11 @@ Set-ExecutionPolicy -Scope Process Bypass
 
 模型按时间切分训练、验证、区间校准和测试数据。正式训练请在 `sample_source` 中标注真实成交为 `real`。重启 Python 服务或调用本机 `POST /reload` 加载输出。缺少真实训练来源的模型默认不启用，估价页面会显示相似商品或规则基线。
 
-新克隆的项目可运行以下命令生成合成数据并训练演示模型。演示模型存放在独立目录，估价页面会标明数据来源。真实成交样本仍需另行评估。
+如果 8001 端口已有定价服务运行，请先停止该服务，避免重复启动。新克隆的项目可运行以下命令生成合成数据并训练演示模型。演示模型存放在独立目录，估价页面会标明数据来源。真实成交样本仍需另行评估。
 
 ```powershell
 .\.venv\Scripts\python.exe demo_data.py
-.\.venv\Scripts\python.exe train.py --data data/campus-v2.csv --dataset-version campus-synthetic-v2 --retention --out models/demo --activate-demo
+.\.venv\Scripts\python.exe train.py --data data/campus-v2.csv --dataset-version campus-synthetic-v2 --retention --experiments --out models/demo --activate-demo
 $env:PRICING_MODEL_DIR='models/demo'
 $env:PRICING_ALLOW_DEMO_MODEL='1'
 .\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8001
