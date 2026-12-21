@@ -41,6 +41,8 @@ public class CommunityController {
         long user=sessions.require(auth).id();
         if (review.score==null || review.score<1 || review.score>5) throw new ApiException("评分需为1至5星");
         if (review.content!=null && review.content.length()>200) throw new ApiException("评价最多200字");
+        if(review.content!=null && db.queryForObject("SELECT EXISTS(SELECT 1 FROM t_block_word WHERE LOCATE(name,?)>0)",Integer.class,review.content)==1)
+            throw new ApiException("内容含敏感词，请修改");
         var orders=db.queryForList("SELECT buyer_id,seller_id,status,IF("+WINDOW_OPEN+",1,0) review_open FROM t_order WHERE id=? FOR UPDATE",id);
         if (orders.isEmpty()) throw new ApiException(HttpStatus.NOT_FOUND,"订单不存在");
         var order=orders.get(0);

@@ -3,7 +3,7 @@ import {ref,onMounted,onUnmounted} from 'vue';
 import {Bell} from '@element-plus/icons-vue';
 import {ElMessage} from 'element-plus';
 import api,{data,message} from './api';
-const emit=defineEmits(['open']);
+const emit=defineEmits(['open','unread']);
 const unread=ref(0),rows=ref([]),dialog=ref(false),more=ref(false),busy=ref(false),error=ref('');
 let timer,version=0;
 async function load(append=false){
@@ -14,6 +14,7 @@ async function load(append=false){
     if(current!==version) return;
     error.value='';
     unread.value=result.unread;
+    emit('unread',result.chatUnread);
     rows.value=append?[...rows.value,...result.rows]:result.rows;
     more.value=result.rows.length===30;
   }catch(e){if(current===version) error.value=message(e);}

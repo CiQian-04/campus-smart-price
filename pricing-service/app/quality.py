@@ -15,7 +15,7 @@ def rejection_reasons(real_train, real_test, annotation):
     if annotation.get("agreement", -1) < THRESHOLDS["annotation_agreement_min"]:
         reasons.append("condition_annotation_unverified")
     if real_test["count"] and (
-            real_test["mape"] > THRESHOLDS["mape_max"] or real_test["picp"] < THRESHOLDS["picp_min"]
+            real_test.get("mape") is None or real_test["mape"] > THRESHOLDS["mape_max"] or real_test["picp"] < THRESHOLDS["picp_min"]
             or real_test["avg_relative_width"] > THRESHOLDS["relative_width_max"]):
         reasons.append("metrics_outside_gate")
     return reasons

@@ -67,11 +67,19 @@ async function load(signal) {
     if(!signal?.aborted) error.value=message(e);
   } finally {if(!signal?.aborted) loading.value=false;}
 }
+const alerts=ref([]);
+async function loadAlerts(signal){
+  try{
+    const result=await data(api.get('/admin/evaluation',{signal}));
+    if(!signal.aborted) alerts.value=result.warnings??[];
+  }catch{if(!signal.aborted) alerts.value=null;}
+}
 const refresh=ref(0);
 watch([days,refresh],(_,__,cleanup)=>{
   const controller=new AbortController();
   cleanup(()=>controller.abort());
   void load(controller.signal);
+  void loadAlerts(controller.signal);
 },{immediate:true});
 </script>
 
@@ -89,6 +97,11 @@ watch([days,refresh],(_,__,cleanup)=>{
         </div>
         <el-button :icon="Refresh" :loading="loading" @click="refresh++">刷新</el-button>
       </div>
+    </div>
+    <p v-if="alerts===null">估价预警暂不可用</p>
+    <div v-else-if="alerts.length" role="alert" class="box" style="color:#ad3030">
+      真实成交触发 {{alerts.length}} 项估价预警
+      <el-button text @click="emit('open','pricing-quality')">查看覆盖率和偏差</el-button>
     </div>
     <div v-if="error" role="alert" class="box">{{error}} <el-button @click="refresh++">重试</el-button></div>
     <div v-else-if="loading||!report" role="status" class="box">正在加载看板…</div>

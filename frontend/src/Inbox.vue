@@ -1,15 +1,16 @@
 <script setup>
-import {computed,onMounted,onUnmounted,reactive,ref,watch} from 'vue';
+import {computed,onMounted,onUnmounted,ref,watch} from 'vue';
 import {ElMessage} from 'element-plus';
 import {ChatDotRound,Search,Refresh} from '@element-plus/icons-vue';
+import {chatToken} from "./api";
 import api,{data,message} from './api';
 import ConversationWindow from './ConversationWindow.vue';
 
-const props=defineProps({me:Object,initialChat:Object});
-const emit=defineEmits(['opened','item']);
+const props=defineProps({me:Object,initialChat:Object,state:Object});
+const emit=defineEmits(['opened','item','order','unread']);
 const rows=ref([]),activeId=ref(null),search=ref(''),expanded=ref(false);
-const loading=ref(true),error=ref(''),drafts=reactive({});
-const pending=reactive(new Set());
+const loading=ref(true),error=ref('');
+const {drafts,pending}=props.state;
 const current=computed(()=>rows.value.find(row=>row.id===activeId.value));
 const filtered=computed(()=>{
   const term=search.value.trim().toLowerCase();
@@ -35,6 +36,7 @@ async function load() {
     const result=await data(api.get('/conversations'));
     if(sequence!==request) return;
     rows.value=result;
+    emit('unread',unread.value);
     error.value='';
     if(props.initialChat) {
       activeId.value=props.initialChat.id;
@@ -57,7 +59,14 @@ async function sendMessage(id) {
   if(!content||pending.has(id)) return false;
   pending.add(id);
   try {
-    await api.post('/conversations/'+id+'/messages',{content});
+    if(ready&&socket.readyState===WebSocket.OPEN){
+      const key=String(++serial);
+      await new Promise((resolve,reject)=>{
+        const timeout=setTimeout(()=>{acks.delete(key);reject(new Error('发送结果未知，请核对消息后再试'));},8000);
+        acks.set(key,msg=>{clearTimeout(timeout);msg.ok?resolve():reject(new Error(msg.error));});
+        socket.send(JSON.stringify({id,key,content}));
+      });
+    } else await api.post('/conversations/'+id+'/messages',{content});
     drafts[id]='';
     return true;
   } catch(e) {
@@ -70,11 +79,26 @@ function escape(event) {
   if(event.key==='Escape' && !document.querySelector('.el-overlay:not([style*="display: none"])')) expanded.value=false;
 }
 watch(()=>props.initialChat,chat=>{if(chat) void load();});
+let socket,ready=false,serial=0,reconnect,closed=false;
+const acks=new Map();
+function connect(){
+  if(closed||!chatToken()) return;
+  socket=new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host+'/ws/chat');
+  socket.onopen=()=>socket.send(JSON.stringify({token:chatToken()}));
+  socket.onmessage=({data})=>{
+    if(data==='ready'){ready=true;return;}
+    if(data==='refresh'){void load();window.dispatchEvent(new Event('chat-refresh'));return;}
+    const msg=JSON.parse(data);
+    acks.get(msg.key)?.(msg);acks.delete(msg.key);
+  };
+  socket.onclose=()=>{ready=false;if(!closed) reconnect=setTimeout(connect,5000);};
+}
 onMounted(()=>{
+  connect();
   void load();
   window.addEventListener('keydown',escape);
 });
-onUnmounted(()=>{request++;clearTimeout(timer);window.removeEventListener('keydown',escape);});
+onUnmounted(()=>{closed=true;clearTimeout(reconnect);socket?.close();request++;clearTimeout(timer);window.removeEventListener('keydown',escape);});
 </script>
 
 <template>
@@ -108,7 +132,7 @@ onUnmounted(()=>{request++;clearTimeout(timer);window.removeEventListener('keydo
     <ConversationWindow v-if="current" :key="current.id" :thread="current" :me="me"
       :send-message="sendMessage" :sending="pending.has(current.id)"
       v-model:draft="drafts[current.id]" v-model:expanded="expanded"
-      @back="back" @changed="load" @item="id=>emit('item',id)"/>
+      @back="back" @order="id=>emit('order',id)" @changed="load" @item="id=>emit('item',id)"/>
     <div v-else class="placeholder"><ChatDotRound/><strong>{{rows.length?'选择会话查看聊天记录':'暂无会话'}}</strong></div>
   </section>
 </template>

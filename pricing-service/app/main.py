@@ -28,9 +28,11 @@ LABELS = {
 }
 
 
-def load_models():
+def load_models(candidate_path=None):
     demo = ALLOW_DEMO and (MODEL_DIR / "demo.json").exists()
     manifest = MODEL_DIR / ("demo.json" if demo else "active.json")
+    if candidate_path is not None:
+        manifest = candidate_path
     if not manifest.exists():
         return None
     metadata = json.loads(manifest.read_text(encoding="utf-8"))
@@ -92,6 +94,34 @@ def health():
             "demoModel": bool(current and current[2])}
 
 
+@app.get("/versions")
+def versions():
+    rows=[]
+    for path in sorted(MODEL_DIR.glob("v*.json"),reverse=True):
+        try:
+            meta=json.loads(path.read_text(encoding="utf-8"))
+            if path.stem!=meta["version"]:
+                continue
+            rows.append({"version":path.stem,"sample_size":meta["sample_size"],
+                         "summary":meta["metrics"],"trained_at":meta.get("trained_at"),
+                         "sources":meta.get("training_sources"),"passed":meta.get("quality_gate",{}).get("passed",False)})
+        except (KeyError,ValueError,OSError):
+            LOG.warning("event=invalid_manifest")
+    return rows
+
+
+@app.get("/evaluation")
+def evaluation():
+    current = app.state.model
+    if not current:
+        return {"available": False}
+    metadata, _, demo = current
+    return {"available": True, "demo": demo, "version": metadata["version"],
+            "sources": metadata.get("splits", {}).get("test", {}).get("sources", {}),
+            "experiments": metadata.get("experiments"), "curve": metadata.get("training_curve"), "examples": metadata.get("examples", []),
+            "categories": metadata.get("per_category_metrics", {}), "metrics": metadata.get("metrics", {})}
+
+
 @app.post("/reload")
 def reload_model():
     try:
@@ -149,14 +179,19 @@ def predict(r: QuoteInput, trace_id=""):
     if app.state.load_error:
         fallback_reason = "模型加载失败，已采用备用定价"
         service_error = "MODEL_LOAD_FAILED"
+    model_category=r.category_id
     supported=False
     if current:
         metadata, _, demo = current
         if demo:
             categories=metadata.get("training_categories") or metadata.get("per_category_metrics",{})
-            supported=str(r.category_id) in categories
+            eligible={int(k) for k,v in categories.items() if isinstance(v,int) and v>=50}
         else:
-            supported=r.category_id in metadata["quality_gate"]["eligible_categories"]
+            eligible=set(metadata["quality_gate"]["eligible_categories"])
+        if model_category not in eligible and r.parent_category_id in eligible:
+            model_category=r.parent_category_id
+            context["parentModelCategory"]=model_category
+        supported=model_category in eligible
         if metadata.get("target")=="retention_pct" and r.original_price is None:
             supported=False
             fallback_reason="保值率模型需要原价，已按市场参考价估算"
@@ -165,7 +200,7 @@ def predict(r: QuoteInput, trace_id=""):
     if current and supported:
         metadata, models, demo = current
         try:
-            model_vector = dict(vector, used_months=0, used_ratio=0)
+            model_vector = dict(vector, category_id=model_category, used_months=0, used_ratio=0)
             comparisons = [list(dict(model_vector, condition_score=score).values()) for score in CONDITION]
             margin = float(metadata.get("calibration", {}).get("log_margin", 0))
             scale=age_factor*(r.original_price/100 if metadata.get("target")=="retention_pct" else 1)
@@ -178,10 +213,10 @@ def predict(r: QuoteInput, trace_id=""):
                            sample_size=metadata.get("sample_size", 0), metrics=metadata.get("metrics", {}),
                            model_audit={key: metadata[key] for key in ("dataset", "annotation_quality", "splits",
                                                                          "per_category_metrics", "quality_gate", "feature_version")}
-                                       | {"pricing_policy": PRICING_POLICY,"target":metadata.get("target","price")},
+                                       | {"trained_at":metadata.get("trained_at"),"pricing_policy": PRICING_POLICY,"target":metadata.get("target","price")},
                            demoModel=demo,
                            pricingContext=dict(context, usageReferenceMonths=0, usageAdjustment=age_factor - 1),
-                           model_features=dict(audit_fields["model_features"], used_months=0, used_ratio=0))
+                           model_features=dict(audit_fields["model_features"], category_id=model_category, used_months=0, used_ratio=0))
         except Exception:
             LOG.exception("event=model_inference_failed traceId=%s version=%s category=%s", trace_id, metadata.get("version"), r.category_id)
             fallback_reason = "模型推理失败，已采用备用定价"

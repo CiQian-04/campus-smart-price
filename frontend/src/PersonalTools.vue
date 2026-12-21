@@ -4,7 +4,7 @@ import {ElMessage,ElMessageBox} from 'element-plus';
 import {Star,ChatDotRound,Clock,TrendCharts,Lock,ArrowRight} from '@element-plus/icons-vue';
 import api,{data,message} from './api';
 const props=defineProps({uid:Number,openFavorites:Boolean});
-const emit=defineEmits(['item','changed','history']);
+const emit=defineEmits(['item','changed','history','report']);
 const tools=[
   ['我的收藏',Star,'saved?favorites=true'],['浏览足迹',Clock,'saved?favorites=false'],
   ['估价记录',TrendCharts],['修改密码',Lock],['收到的评价',ChatDotRound]
@@ -78,7 +78,7 @@ async function password(){
     <el-button v-if="active===1" @click="clear">清空足迹</el-button>
     <template v-if="active===4">
       <article v-for="row in rows" :key="row.id" class="row">
-        <div><el-rate :model-value="row.score" disabled/><p>{{row.is_default?'系统默认好评':row.content||'未填写文字评价'}}</p><small>{{time(row.epoch)}}</small></div>
+        <div><el-rate :model-value="row.score" disabled/><p>{{row.is_default?'系统默认好评':row.content||'未填写文字评价'}}</p><small>{{time(row.epoch)}}</small><el-button v-if="!row.is_default" text @click="emit('report',row.id)">举报评价</el-button></div>
       </article>
     </template>
     <template v-else>

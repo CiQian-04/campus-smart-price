@@ -5,7 +5,7 @@ import {ArrowLeft,ArrowDown,ArrowRight,Close,FullScreen,Goods,Promotion} from '@
 import api,{message} from './api';
 
 const props=defineProps({me:Object,thread:Object,sendMessage:Function,sending:Boolean});
-const emit=defineEmits(['back','changed','item']);
+const emit=defineEmits(['back','changed','item','order']);
 const draft=defineModel('draft',{type:String,default:''});
 const expanded=defineModel('expanded',{type:Boolean,default:false});
 const url='/conversations/'+props.thread.id+'/messages';
@@ -16,6 +16,12 @@ const abort=new AbortController();
 const day=new Intl.DateTimeFormat('zh-CN',{timeZone:'Asia/Shanghai',year:'numeric',month:'long',day:'numeric'});
 const clock=new Intl.DateTimeFormat('zh-CN',{timeZone:'Asia/Shanghai',hour:'2-digit',minute:'2-digit',hourCycle:'h23'});
 const states=['草稿','在售','已预订','已售出','已下架','待审核','审核驳回','已删除'];
+const orderLabel=computed(()=>{
+  const row=props.thread;
+  if(row.case_id) return '仲裁中，暂停交货';
+  if(row.cancel_requested_by) return '取消申请待处理';
+  return ({10:'待卖家确认',20:'待面交',30:'交易已完成'})[row.order_status];
+});
 const peerRole=computed(()=>props.thread.seller_id===props.me.id?'买家':'卖家');
 const money=new Intl.NumberFormat('zh-CN',{style:'currency',currency:'CNY'});
 let timer,inflight;
@@ -98,11 +104,12 @@ function onEnter(event) {
 }
 const viewport=new ResizeObserver(()=>{if(!away.value) bottom();});
 onMounted(()=>{
+  window.addEventListener('chat-refresh',sync);
   viewport.observe(log.value);
   void sync();
   timer=setInterval(()=>{if(!document.hidden) void sync();},4000);
 });
-onUnmounted(()=>{abort.abort();clearInterval(timer);viewport.disconnect();});
+onUnmounted(()=>{window.removeEventListener('chat-refresh',sync);abort.abort();clearInterval(timer);viewport.disconnect();});
 </script>
 
 <template>
@@ -119,6 +126,13 @@ onUnmounted(()=>{abort.abort();clearInterval(timer);viewport.disconnect();});
       <span v-else class="fallback"><Goods/></span>
       <span class="info"><strong>{{thread.title}}</strong><small>{{thread.campus||'校内面交'}} · {{states[thread.item_status]}}</small></span>
       <b>{{money.format(thread.price)}}</b><ArrowRight v-if="thread.item_status===1"/>
+    </button>
+    <button v-if="thread.order_id" class="meeting" @click="emit('order',thread.order_id)">
+      <span>
+        <strong>{{orderLabel}}</strong>
+        <small v-if="thread.order_status!==30&&!thread.case_id&&!thread.cancel_requested_by">{{thread.meet_time?.replace('T',' ').slice(0,16)}}（北京时间）<br>{{thread.meet_place}}</small>
+      </span>
+      <span>查看订单 <ArrowRight/></span>
     </button>
     <div v-if="syncError" class="error" role="alert">{{syncError}} <button @click="sync">重试</button></div>
     <div class="messages">
@@ -174,6 +188,12 @@ h2{margin:0;font-size:18px}
 .info{min-width:0;flex:1;display:grid;gap:4px;font-size:14px}
 .info small,.tools small,time{color:#687e73;font-size:12px}
 .item b{color:#a14c30;font-size:16px}.item>svg{width:14px;color:#758b80}
+.meeting{display:flex;align-items:center;justify-content:space-between;gap:10px;text-align:left;background:#e7f3eb;color:#225e40;padding:10px 20px;font-size:13px;border-bottom:1px solid #dae7df}
+.meeting:hover{background:#dceee2}
+.meeting span:first-child{min-width:0}
+.meeting span:last-child{display:flex;align-items:center;gap:3px;flex:none}
+.meeting small{display:block;font-size:12px;line-height:1.5;margin-top:3px;overflow-wrap:anywhere}
+.meeting svg{width:14px}
 .messages{flex:1;min-height:0;position:relative}
 .history{position:absolute;inset:0;overflow-y:auto;overscroll-behavior:contain;overflow-anchor:none;padding:12px 24px 18px}
 .history:focus-visible{outline:2px solid #79ac92;outline-offset:-2px}

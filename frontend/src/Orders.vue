@@ -6,11 +6,12 @@ import {usePagedList} from './usePagedList';
 import ListPager from './ListPager.vue';
 import TradeToolbar from './TradeToolbar.vue';
 import TradeCover from './TradeCover.vue';
-import {Refresh,Location,Clock} from '@element-plus/icons-vue';
+import {Refresh,Location,Clock,ChatDotRound,Calendar} from '@element-plus/icons-vue';
+import {canExport,downloadCalendar} from './meetingCalendar';
 const props=defineProps({me:Object,initialId:Number,initialStatus:Number,initialItem:Object});
-const emit=defineEmits(['opened','market']);
+const emit=defineEmits(['opened','market','chat']);
 const orders=usePagedList('/orders/mine',12), detail=ref(null), review=ref(null);
-const filters=reactive({role:props.initialItem?'seller':'all',status:props.initialStatus??null,q:'',itemId:props.initialItem?.id});
+const filters=reactive({role:props.initialItem?'seller':'all',status:props.initialStatus??null,q:'',itemId:props.initialItem?.id,todo:false});
 const busy=ref(false);
 const feedback=reactive({score:5,content:''});
 const states={10:'待确认',20:'待面交',30:'已完成',40:'已取消',50:'已关闭'};
@@ -29,6 +30,27 @@ function nextStep(row){
 async function safe(fn) { try {await fn();} catch(error) {ElMessage.error(message(error));} }
 function filter(params={}) {Object.assign(filters,params);return orders.load(1,filters);}
 async function inspect(id) { detail.value=await data(api.get('/orders/'+id)); }
+async function contact(row) {
+  if(busy.value) return;
+  busy.value=true;
+  try {
+    const thread=await data(api.post('/conversations/orders/'+row.id));
+    emit('chat',thread);
+  } catch(e) {ElMessage.error(message(e));}
+  finally {busy.value=false;}
+}
+async function exportMeeting(id) {
+  await safe(async()=>{
+    await inspect(id);
+    if(detail.value?.id!==id) return;
+    if(!canExport(detail.value)) {
+      ElMessage.warning('面交时间已过或订单状态已变化，无法导出');
+      await orders.load();
+      return;
+    }
+    downloadCalendar(detail.value,title(detail.value));
+  });
+}
 async function change(row,action,accept) {
   if(busy.value) return;
   busy.value=true;
@@ -76,7 +98,10 @@ onMounted(()=>safe(filter));
 <section class="trade-page">
   <div class="page-title">
     <div><h1>我的订单</h1><p>查看买卖进度，安排校园面交</p></div>
-    <el-button :icon="Refresh" :loading="orders.loading" @click="orders.load()">刷新</el-button>
+    <div class="actions order-actions">
+      <el-checkbox :model-value="filters.todo" @change="todo=>filter({todo})">待我处理</el-checkbox>
+      <el-button :icon="Refresh" :loading="orders.loading" @click="orders.load()">刷新</el-button>
+    </div>
   </div>
   <TradeToolbar :list="orders" :filters="filters" :statuses="Object.entries(states).map(([id,label])=>[Number(id),label])"
     placeholder="商品名或订单号" @search="filter">
@@ -88,8 +113,8 @@ onMounted(()=>safe(filter));
   <p v-if="filters.itemId" class="trade-hint">关联商品 · {{initialItem.title}} <el-button link type="primary" @click="filter({itemId:null})">解除筛选</el-button></p>
   <p v-if="orders.loading" role="status">正在加载订单…</p>
   <p v-else-if="orders.error" role="alert">{{orders.error}} <el-button @click="orders.load()">重试</el-button></p>
-  <el-empty v-else-if="!orders.rows.length" class="trade-empty" description="暂无符合条件的订单">
-    <el-button v-if="filters.status||filters.role!=='all'||filters.q||filters.itemId" @click="filter({role:'all',status:null,q:'',itemId:null})">查看全部订单</el-button>
+  <el-empty v-else-if="!orders.rows.length" class="trade-empty" :description="filters.todo?'当前筛选下暂无待办订单':'暂无符合条件的订单'">
+    <el-button v-if="filters.todo||filters.status||filters.role!=='all'||filters.q||filters.itemId" @click="filter({role:'all',status:null,q:'',itemId:null,todo:false})">查看全部订单</el-button>
     <el-button v-else @click="emit('market')">去集市逛逛</el-button>
   </el-empty>
   <article v-for="row in orders.rows" v-else :key="row.id" class="trade-card order">
@@ -109,6 +134,7 @@ onMounted(()=>safe(filter));
     <div class="trade-controls" :inert="busy">
       <small v-if="!row.case_id&&!row.cancel_requested_by&&row.status<=20" class="hint">{{nextStep(row)}}</small>
       <el-button @click="safe(()=>inspect(row.id))">详情</el-button>
+      <el-button v-if="row.status<=30" :icon="ChatDotRound" @click="contact(row)">{{row.buyer_id===me.id?'联系卖家':'联系买家'}}</el-button>
       <el-tag v-if="row.case_id" type="warning">仲裁中 · 暂停交易</el-tag>
       <template v-else>
       <el-button v-if="row.status===20" @click="appeal(row)">申请仲裁</el-button>
@@ -135,6 +161,11 @@ onMounted(()=>safe(filter));
     <p v-else>{{states[detail.status]}}</p>
     <p>买家 {{detail.buyer_nickname}} · 卖家 {{detail.seller_nickname}}</p>
     <p>{{detail.meet_place || '—'}} · {{date(detail.meet_time)}}</p>
+    <div v-if="detail.status<=30" class="actions">
+      <el-button :icon="ChatDotRound" :loading="busy" @click="contact(detail)">{{detail.buyer_id===me.id?'联系卖家':'联系买家'}}</el-button>
+      <el-button v-if="canExport(detail)" :icon="Calendar" @click="exportMeeting(detail.id)">导出日历</el-button>
+    </div>
+    <p v-if="canExport(detail)" class="calendar-note">导入日历后预留 30 分钟，提前 30 分钟提醒。订单变更后请手动更新日历。</p>
     <div v-for="(entry,i) in detail.cases" :key="i"><p>仲裁申请 · {{entry.reason}}</p><p>{{entry.decision?(entry.decision==='cancel'?'取消订单':'恢复交易')+' · '+entry.remark:'等待管理员处理，请暂停交货'}}</p></div>
     <h3>订单动态</h3>
     <el-timeline><el-timeline-item v-for="entry in detail.timeline" :key="entry.id" :timestamp="new Date(entry.epoch*1000).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai'})">{{events[entry.event_type] ?? states[entry.to_status]}}</el-timeline-item></el-timeline>
@@ -150,6 +181,10 @@ onMounted(()=>safe(filter));
 .roles button{flex:1;white-space:nowrap;border:none;background:none;color:#577064;padding:7px 14px;border-radius:7px;font-size:14px}
 .roles button[aria-pressed=true]{background:#fff;box-shadow:0 1px 5px #224c321c;color:#155438;font-weight:600}
 .order{margin:0 0 14px}
+.order-actions{justify-content:flex-end}
+.order-actions .el-checkbox{margin-right:0}
+.page-title{flex-wrap:wrap}
+.calendar-note{font-size:12px;line-height:1.6;color:#5c7267}
 .order-top{margin-bottom:16px;font-size:14px}
 .order-top small,.order-number{font-size:12px;overflow-wrap:anywhere}
 .order-top small{flex:1}

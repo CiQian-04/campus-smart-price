@@ -73,9 +73,9 @@ def clean(path, dataset_version):
             continue
         if unique_key:
             seen.add(unique_key)
-        clean_rows.append((published, source, quote.category_id, price, round(baseline(quote),2)))
+        clean_rows.append((published, source, quote.category_id, price, round(baseline(quote),2), quote.title+" "+quote.description))
         x.append(features(quote))
-    clean_data = pd.DataFrame(clean_rows, columns=["date", "source", "category", "price", "baseline"])
+    clean_data = pd.DataFrame(clean_rows, columns=["date", "source", "category", "price", "baseline", "text"])
     order = clean_data.sort_values("date", kind="stable").index
     clean_data = clean_data.loc[order].reset_index(drop=True)
     x = pd.DataFrame(x, columns=FEATURES).loc[order].reset_index(drop=True)
@@ -149,6 +149,11 @@ def age_factors(x):
     return np.array([usage_factor(category, months) for category, months in zip(x["category_id"], x["used_months"])])
 
 
+def mape(error, actual):
+    valid = actual >= 5
+    return float((error[valid]/actual[valid]).mean()) if valid.any() else None
+
+
 def evaluate(values, actual):
     if not len(actual):
         return {"count": 0}
@@ -156,7 +161,8 @@ def evaluate(values, actual):
     error = abs(actual-mid)
     width = high-low
     return {"count": len(actual), "mae": float(error.mean()), "rmse": float(np.sqrt(np.mean(error**2))),
-            "mape": float((error/actual).mean()), "picp": float(((actual>=low)&(actual<=high)).mean()),
+            "mape": mape(error,actual), "mape_count": int((actual>=5).sum()),
+            "width_ratio": float(width.mean()/mid.mean()) if mid.mean()>0 else None, "picp": float(((actual>=low)&(actual<=high)).mean()),
             "avg_width": float(width.mean()), "avg_relative_width": float((width/actual).mean())}
 
 
@@ -164,7 +170,7 @@ def compare_baseline(values, test):
     actual=test.price.to_numpy()
     metrics=evaluate(values,actual)
     error=np.abs(actual-test.baseline.to_numpy())
-    metrics.update(baseline_mape=float((error/actual).mean()),baseline_mae=float(error.mean()))
+    metrics.update(baseline_mape=mape(error,actual),baseline_mae=float(error.mean()))
     return metrics
 
 
@@ -194,11 +200,49 @@ def production_gate(train, test, values, annotation):
     return {"passed": bool(eligible), "eligible_categories": eligible, "per_category": rows, "thresholds": thresholds}
 
 
+def experiments(data, x, masks, metrics, categories):
+    """Independent, chronological ablations. Learn the vocabulary only on training rows."""
+    from sklearn.feature_extraction.text import TfidfVectorizer
+    from sklearn.decomposition import TruncatedSVD
+    train, valid, test = (masks[k] for k in ("train","validation","test"))
+    y = data.price.to_numpy()
+    results = {"E1": {"mae":metrics["baseline_mae"],"mape":metrics["baseline_mape"]}}
+    design = x.iloc[:, :9].copy()
+    def score():
+        model = lgb.LGBMRegressor(n_estimators=500,learning_rate=.05,max_depth=6,n_jobs=2,verbosity=-1,random_state=42)
+        model.fit(design.loc[train],np.log1p(y[train]),sample_weight=data.source[train].map(WEIGHTS),
+                  eval_set=[(design.loc[valid],np.log1p(y[valid]))],callbacks=[lgb.early_stopping(40,verbose=False)])
+        error = abs(y[test]-np.maximum(.01,np.expm1(model.predict(design.loc[test]))))
+        return {"mae":float(error.mean()),"mape":mape(error,y[test]),"features":design.shape[1]}
+    results["E2"]=score()
+    vectorizer=TfidfVectorizer(analyzer="char",ngram_range=(1,2),max_features=4096)
+    if data.text[train].str.strip().ne("").any():
+        text=vectorizer.fit_transform(data.text[train])
+        rank=min(32,min(text.shape)-1)
+        if rank>0:
+            svd=TruncatedSVD(rank,random_state=42).fit(text)
+            design=design.join(pd.DataFrame(svd.transform(vectorizer.transform(data.text))).add_prefix("text_"))
+            results["E3"]=score()
+    results.setdefault("E3",{"skipped":"缺少可用于降维的文本"})
+    if x.img_wear_score[train].notna().any() and x.img_wear_score[test].notna().any():
+        design=design.join(x[["img_wear_score","photo_wear_missing"]])
+        results["E4"]=score()
+    else:
+        results["E4"]={"skipped":"未提供训练和测试图像磨损评分"}
+    design=design.join(x[["cat_p25_price","cat_p75_price","cat_onsale_cnt","cat_deal_cnt_30d",
+                          "supply_demand_ratio","semester_phase","publish_month","market_spread","market_median_ratio"]])
+    results["E5"]=score()
+    results["E6"]=metrics
+    results["E7"]=categories
+    return results
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--data", type=Path, default=Path("data/deals.csv"))
     parser.add_argument("--out", type=Path, default=Path("models"))
     parser.add_argument("--dataset-version")
+    parser.add_argument("--experiments", action="store_true")
     parser.add_argument("--annotation-report", type=Path)
     parser.add_argument("--retention", action="store_true", help="按原价百分比建模，要求每条样本均含原价")
     action = parser.add_mutually_exclusive_group()
@@ -252,6 +296,17 @@ def main():
                 "training_sources":counts(data.source[masks["train"]]),"splits":describe_splits(data,masks),
                 "metrics":metrics,"per_category_metrics":per_category,"quality_gate":gate,
                 "calibration":{"log_margin":margin,"sample_size":calibration_count,"sources":counts(data.source[calibration])}}
+    if args.experiments:
+        manifest["experiments"]=experiments(data,x,masks,metrics,per_category)
+    point = models["point"]
+    losses = point.evals_result_["valid_0"]["l2"]
+    manifest["training_curve"] = {"loss": losses, "best": point.best_iteration_}
+    # Use evenly spaced examples for display. Metrics above use the entire holdout.
+    indices = np.linspace(0, len(test)-1, min(80, len(test)), dtype=int)
+    manifest["examples"] = [
+        {"category": int(test.category.iloc[i]), "actual": round(float(test.price.iloc[i]), 2),
+         "predicted": round(float(values[i, 1]), 2)} for i in indices
+    ]
     for name,model in models.items():
         (out / f"{version}-{name}.txt").write_text(model.booster_.model_to_string(),encoding="utf-8")
     candidate = out / f"{version}.json"

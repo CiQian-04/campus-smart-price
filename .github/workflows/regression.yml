@@ -15,6 +15,7 @@ jobs:
           node-version: 22
       - run: npm ci && npm run build
         working-directory: frontend
+      - run: node --test tests/calendar.test.mjs
       - run: docker compose --profile app up -d --build --wait
       - name: Pricing tests
         run: |

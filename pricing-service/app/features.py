@@ -30,6 +30,7 @@ class Candidate(BaseModel):
 
 class QuoteInput(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    parent_category_id: int | None = Field(default=None, gt=0)
     feature_version: Literal["campus-price-v2"] = FEATURE_VERSION
     category_id: int = Field(gt=0)
     original_price: float | None = Field(default=None, ge=.01, le=99_999_999.99)

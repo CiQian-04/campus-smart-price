@@ -36,12 +36,47 @@ function Start-Window([string]$Name, [string[]]$Arguments) {
   Start-Process -FilePath 'powershell.exe' -ArgumentList $childArgs -WorkingDirectory $Root
 }
 
-if ($Service -eq 'all') {
-  Require-Command 'docker' '请先安装并启动 Docker Desktop。'
-  Require-Command 'npm' '请安装 Node.js 20 或更高版本。'
-  Require-Command 'py' '请安装 Python 3.12。'
-  Require-BackendLauncher
+function Test-CampusService([string]$Name) {
+  try {
+    switch ($Name) {
+      'pricing' {
+        $health = Invoke-RestMethod 'http://127.0.0.1:8001/health' -TimeoutSec 3
+        return $health.status -eq 'ok' -and $health.featureVersion -like 'campus-*'
+      }
+      'backend' {
+        $health = Invoke-RestMethod 'http://127.0.0.1:8080/api/v1/health/ready' -TimeoutSec 3
+        return $health.success -and $health.data.status -eq 'ready'
+      }
+      'frontend' {
+        $page = Invoke-WebRequest 'http://127.0.0.1:5173/' -UseBasicParsing -TimeoutSec 3
+        return $page.Content -match '/src/main.js' -and $page.Content -match 'favicon.png'
+      }
+    }
+  } catch { return $false }
+}
 
+if ($Service -eq 'all') {
+  Set-Location $Root
+  $ports = @{ pricing=8001; backend=8080; frontend=5173 }
+  $running = @{}
+  $listeners = [Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners()
+  foreach ($name in $ports.Keys) {
+    $port = $ports[$name]
+    $running[$name] = ($listeners.Port -contains $port) -and (Test-CampusService $name)
+    if ($running[$name]) {
+      Write-Host "$name 已在端口 $port 运行，复用当前服务。" -ForegroundColor Green
+    } elseif ($listeners.Port -contains $port) {
+      throw "端口 $port 已被占用，但 $name 尚未就绪。请检查对应服务窗口或稍后重试。"
+    }
+  }
+  if (-not $running.frontend) { Require-Command 'npm' '请安装 Node.js 20 或更高版本。' }
+  if (-not $running.backend) {
+    Require-Command 'docker' '请先安装并启动 Docker Desktop。'
+    Require-BackendLauncher
+  }
+}
+
+function Initialize-CampusDatabase {
   Write-Host '选择数据库：' -ForegroundColor Cyan
   Write-Host '  1. Docker Compose MySQL（默认）'
   Write-Host '  2. 小皮面板 MySQL（需已启动并已导入项目表结构）'
@@ -55,48 +90,53 @@ if ($Service -eq 'all') {
     $securePassword = Read-Host '数据库密码' -AsSecureString
     $DbPassword = [System.Net.NetworkCredential]::new('', $securePassword).Password
     $DbUrl = "jdbc:mysql://${hostName}:${port}/${databaseName}?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true&useSSL=false"
-    docker compose up -d redis
+    docker compose up -d --wait redis | Out-Host
     if ($LASTEXITCODE -ne 0) { throw 'Redis 启动失败。' }
-    $modeArgs = @('-Database','local')
+    return @{Mode='local'; Url=$DbUrl; User=$DbUser; Password=$DbPassword}
   } else {
-    docker compose up -d --wait mysql redis
+    docker compose up -d --wait mysql redis | Out-Host
     if ($LASTEXITCODE -ne 0) { throw 'Docker MySQL/Redis 启动失败。' }
-    $modeArgs = @('-Database','docker')
+    return @{Mode='docker'}
   }
+}
 
+if ($Service -eq 'all') {
   $py = Join-Path $Root 'pricing-service\.venv\Scripts\python.exe'
-  if (-not (Test-Path $py)) {
+  if (-not $running.pricing -and -not (Test-Path $py)) {
+    Require-Command 'py' '请安装 Python 3.12。'
     Push-Location (Join-Path $Root 'pricing-service')
     try { py -3.12 -m venv .venv; if ($LASTEXITCODE -ne 0) { throw 'Python 3.12 虚拟环境创建失败。' }; .\.venv\Scripts\python.exe -m pip install -r requirements.txt; if ($LASTEXITCODE -ne 0) { throw '定价服务依赖安装失败。' } }
     finally { Pop-Location }
   }
-  if (-not (Test-Path (Join-Path $Root 'frontend\node_modules'))) {
+  if (-not $running.frontend -and -not (Test-Path (Join-Path $Root 'frontend\node_modules'))) {
     Push-Location (Join-Path $Root 'frontend')
     try { npm ci; if ($LASTEXITCODE -ne 0) { throw '前端依赖安装失败。' } }
     finally { Pop-Location }
   }
-  Start-Window 'pricing' @()
-  Start-Sleep -Seconds 2
-  if ($choice -eq '2') {
+  if (-not $running.backend) { $config = Initialize-CampusDatabase }
+  if (-not $running.pricing) { Start-Window 'pricing' @() }
+  if ($running.backend) {
+    Write-Host '沿用当前后端的数据库连接。'
+  } elseif ($config.Mode -eq 'local') {
     $previousDbUrl = $env:DB_URL
     $previousDbUser = $env:DB_USER
     $previousDbPassword = $env:DB_PASSWORD
     try {
-      $env:DB_URL = $DbUrl
-      $env:DB_USER = $DbUser
-      $env:DB_PASSWORD = $DbPassword
-      Start-Window 'backend' $modeArgs
+      $env:DB_URL = $config.Url
+      $env:DB_USER = $config.User
+      $env:DB_PASSWORD = $config.Password
+      Start-Window 'backend' @('-Database','local')
     } finally {
       $env:DB_URL = $previousDbUrl
       $env:DB_USER = $previousDbUser
       $env:DB_PASSWORD = $previousDbPassword
     }
   } else {
-    Start-Window 'backend' $modeArgs
+    Start-Window 'backend' @('-Database','docker')
   }
-  Start-Window 'frontend' @()
+  if (-not $running.frontend) { Start-Window 'frontend' @() }
   Write-Host ''
-  Write-Host '启动窗口已打开。请在各窗口查看启动状态。' -ForegroundColor Green
+  Write-Host '已运行的服务会继续使用原进程。' -ForegroundColor Green
   Write-Host '普通页面： http://localhost:5173/'
   Write-Host '管理后台： http://localhost:5173/admin'
   Write-Host '后端健康： http://localhost:8080/api/v1/health/ready'
@@ -140,6 +180,6 @@ switch ($Service) {
   }
   'frontend' {
     Set-Location (Join-Path $Root 'frontend')
-    npm run dev -- --host 127.0.0.1
+    npm run dev -- --host 127.0.0.1 --strictPort
   }
 }

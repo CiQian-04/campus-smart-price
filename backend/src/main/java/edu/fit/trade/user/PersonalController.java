@@ -43,6 +43,10 @@ public class PersonalController {
                                   @RequestParam(defaultValue="0") long before) {
         long uid=sessions.require(auth).id();
         return ApiResponse.ok(Map.of("unread",db.queryForObject("SELECT COUNT(*) FROM t_notice WHERE user_id=? AND is_read=0",Long.class,uid),
+                "chatUnread",db.queryForObject("""
+                    SELECT COUNT(*) FROM t_conversation c JOIN t_message m ON m.conversation_id=c.id
+                    WHERE (c.buyer_id=? OR c.seller_id=?) AND m.sender_id<>? AND m.is_read=0
+                    """,Long.class,uid,uid,uid),
                 "rows",db.queryForList("""
                     SELECT id,target,order_id,content,is_read,UNIX_TIMESTAMP(created_at) AS epoch
                     FROM t_notice WHERE user_id=? AND id<? ORDER BY id DESC LIMIT 30
@@ -65,6 +69,31 @@ public class PersonalController {
             FROM t_price_quote q LEFT JOIN t_category c ON c.id=q.feature_json->>'$.category_id'
             WHERE q.user_id=? ORDER BY q.id DESC LIMIT 50
             """,sessions.require(auth).id()));
+    }
+
+    @GetMapping("/recommendations")
+    public ApiResponse<?> recommendations(@RequestHeader(value=AUTH,required=false) String auth) {
+        long uid=sessions.require(auth).id();
+        return ApiResponse.ok(db.queryForList("""
+            WITH signals AS (
+              SELECT i.category_id,IF(s.favorite=1,4,0)+
+                IF(s.visited_at>=NOW()-INTERVAL 30 DAY,1,0) weight
+              FROM t_saved_item s JOIN t_item i ON i.id=s.item_id
+              WHERE s.user_id=? AND i.seller_id<>?
+              UNION ALL
+              SELECT i.category_id,6 FROM t_order o JOIN t_item i ON i.id=o.item_id
+              WHERE o.buyer_id=? AND o.status=30
+            ), interests AS (
+              SELECT category_id,SUM(weight) score FROM signals GROUP BY category_id
+            )
+            SELECT i.id,i.title,i.price,c.name category,COALESCE(p.score,0) affinity,
+              (SELECT url FROM t_item_image WHERE item_id=i.id ORDER BY sort_no,id LIMIT 1) cover
+            FROM t_item i JOIN t_user u ON u.id=i.seller_id JOIN t_category c ON c.id=i.category_id
+            LEFT JOIN interests p ON p.category_id=i.category_id
+            LEFT JOIN t_saved_item s ON s.item_id=i.id AND s.user_id=?
+            WHERE i.status=1 AND u.status=0 AND i.seller_id<>? AND COALESCE(s.favorite,0)=0
+            ORDER BY affinity DESC,s.visited_at IS NULL DESC,i.view_count DESC,i.published_at DESC,i.id DESC LIMIT 8
+            """,uid,uid,uid,uid,uid));
     }
 
     @GetMapping("/saved")

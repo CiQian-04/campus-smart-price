@@ -11,7 +11,7 @@ function apply(changes={}) {
 }
 function reset(){
   input.value='';
-  apply(props.filters.role?{role:'all',status:null,itemId:null}:{status:null});
+  apply(props.filters.role?{role:'all',status:null,itemId:null,todo:false}:{status:null});
 }
 </script>
 <template>

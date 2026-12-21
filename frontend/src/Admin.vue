@@ -7,10 +7,15 @@ import api,{data,message} from './api';
 import AdminDashboard from './AdminDashboard.vue';
 import AdminItems from './AdminItems.vue';
 import OrderConflictBoard from './OrderConflictBoard.vue';
+import Maintenance from './Maintenance.vue';
 import Cases from './Cases.vue';
+import ModelEvaluation from './ModelEvaluation.vue';
+import ReportDownloads from './ReportDownloads.vue';
+import {Download} from '@element-plus/icons-vue';
 const props=defineProps({me:Object});
 const panels=[
   ['dashboard','数据看板',DataBoard,'工作台'],
+  ['downloads','报表导出',Download],['manage','基础维护与日志',Collection],
   ['verifications','认证审核',Postcard,'社区与交易'],['items/pending','商品审核',DocumentChecked],
   ['items','商品管理',Goods],['cases','交易仲裁',Switch],['users','用户管理',User],['reports','举报处理',ChatDotSquare],
   ['price-alerts','价格预警',Warning,'智能估价'],['model-versions','模型版本',Collection],
@@ -35,14 +40,17 @@ async function load(path=current.value) {
   current.value=path;
   rows.value=null;
   loadError.value='';
-  if(path==='cases'||path==='dashboard'||path==='items'||path==='order-conflicts') {
+  if(['cases','dashboard','items','order-conflicts','downloads','manage'].includes(path)) {
     loading.value=false;
     return;
   }
   loading.value=true;
   try {
     const result=await data(api.get('/admin/'+path));
-    if(request===panelRequest) rows.value=result;
+    if(request===panelRequest) rows.value=path==='model-versions'?result.map(row=>{
+      const meta=typeof row.metrics==='string'?JSON.parse(row.metrics):row.metrics;
+      return {...row,meta};
+    }):result;
   } catch(error) {
     if(request===panelRequest) loadError.value=message(error);
   } finally {
@@ -106,6 +114,8 @@ onUnmounted(()=>{
   <h1 v-if="current!=='order-conflicts'">{{panels.find(p=>p[0]===current)?.[1]}}</h1>
   <Cases v-if="current==='cases'" :me="me"/>
   <AdminItems v-if="current==='items'"/>
+  <Maintenance v-if="current==='manage'"/>
+  <ReportDownloads v-if="current==='downloads'"/>
   <OrderConflictBoard v-if="current==='order-conflicts'"/>
   <p v-if="loading" role="status">正在加载…</p>
   <div v-else-if="loadError" class="actions"><p role="alert">{{loadError}}</p><el-button @click="load()">重试</el-button></div>
@@ -116,6 +126,7 @@ onUnmounted(()=>{
     <el-button size="small" @click="load('order-conflicts')">查看订单冲突</el-button>
   </div>
   <template v-if="current==='pricing-quality'">
+    <ModelEvaluation/>
     <p>按品类、报价来源和模型版本统计近 30 天成交。缺报价或异常成交单独计数。</p>
     <form class="actions" @submit.prevent="auditQuote"><el-input v-model="auditId" placeholder="估价记录编号"/><el-button native-type="submit">复核估价记录</el-button></form>
   </template>
@@ -138,15 +149,18 @@ onUnmounted(()=>{
       <el-button :disabled="row.id===props.me.id" @click="act('users/'+row.id+'/ban',{banned:!row.status})">{{row.status?'解封':'封禁'}}</el-button>
     </template>
     <template v-if="current==='reports'">
-      <div>{{row.reporter}} · {{['','商品','用户','评价'][row.target_type]}} #{{row.target_id}} · {{['待处理','成立','不成立'][row.status]}}<p>{{row.description}}</p></div>
+      <div>{{row.reporter}} · {{['','商品','用户','评价'][row.target_type]}} #{{row.target_id}} · {{['待处理','成立','不成立'][row.status]}} · {{['','虚假信息','违规商品','欺诈','骚扰辱骂','其他'][row.reason_type]}}<p>{{row.description}}</p></div>
       <div v-if="row.status===0" class="actions"><el-button @click="act('reports/'+row.id+'/handle',{status:1})">成立</el-button>
         <el-button @click="act('reports/'+row.id+'/handle',{status:2})">不成立</el-button></div>
     </template>
     <template v-if="current==='price-alerts'">
-      <span>{{row.title}} · 标价 ¥{{row.price}} · 建议 ¥{{row.p10}}–{{row.p90}} · 偏离 {{Math.round(row.deviation*100)}}%</span>
-      <el-button @click="act('items/'+row.id+'/offline',{})">下架</el-button>
+      <span>{{row.title}} · 标价 ¥{{row.price}} · 建议 ¥{{row.p10}}–{{row.p90}} · 偏离 {{Math.round(row.deviation*100)}}% · 7 天改价 {{row.changes7}} 次 {{row.status===5?"待审核":""}}</span>
+      <el-button v-if="row.status===1" @click="act('items/'+row.id+'/offline',{})">下架</el-button>
     </template>
-    <template v-if="current==='model-versions'">{{row.version}} · {{row.sample_size}} 条训练样本 · {{row.first_seen}}</template>
+    <template v-if="current==='model-versions'"><div><strong>{{row.version}}</strong> · {{row.sample_size}} 条训练样本
+      <p>{{row.meta.trained_at?'训练时间 '+row.meta.trained_at:'首次记录 '+row.first_seen}} · {{row.meta.passed?'已通过生产门槛':'未确认生产资格'}}</p>
+      <p v-if="row.meta.summary">MAPE {{pct(row.meta.summary.mape)}} · PICP {{pct(row.meta.summary.picp)}} · MAE ¥{{row.meta.summary.mae?.toFixed(2)}}</p>
+      </div></template>
     <div v-if="current==='pricing-quality'">
       <strong>{{row.category_name ?? row.category_id}} · {{row.quote_source}} · {{row.model_version}} · {{advice[row.recommendation]}}</strong>
       <p>有效 {{row.valid_count}} 笔 · 缺报价 {{row.missing_count}} 笔 · 异常 {{row.anomaly_count}} 笔</p>

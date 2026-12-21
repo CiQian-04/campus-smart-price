@@ -1,10 +1,12 @@
 <script setup>
+import PriceReport from './PriceReport.vue';
 defineProps({quote:Object,detailsOnly:Boolean});
 const sources={model:'LightGBM',similar:'相似商品',baseline:'规则基线'};
 const percent=value=>new Intl.NumberFormat('zh-CN',{style:'percent',maximumFractionDigits:1}).format(value);
 </script>
 <template>
   <div v-if="quote" class="estimate">
+    <PriceReport v-if="quote.report" :quote="quote"/>
     <div v-if="!detailsOnly"><strong>建议价 ¥{{quote.p50}}</strong> · 参考区间 ¥{{quote.p10}}–{{quote.p90}}</div>
     <p>{{sources[quote.source] ?? quote.source}} <span v-if="quote.fallbackReason"> · {{quote.fallbackReason}}</span></p>
     <p v-if="quote.categoryDeals30d!=null">同品类近 30 天成交 {{quote.categoryDeals30d}} 笔{{quote.demoMarket?'（演示行情）':''}} · 区间宽度 ¥{{(quote.p90-quote.p10).toFixed(2)}}</p>

@@ -32,7 +32,7 @@ def sql(statement):
     ], cwd=PROJECT, capture_output=True, check=True)
     return result.stdout.decode("utf-8").strip()
 
-def request(path, status=200, *, payload=None, token=None, method=None, multipart=None, binary=False, total=None, more=None):
+def request(path, status=200, *, payload=None, token=None, method=None, multipart=None, binary=False, total=None, more=None, error_text=None):
     headers = {}
     if token:
         headers["Authorization"] = "Bearer " + token["accessToken"]
@@ -71,6 +71,8 @@ def request(path, status=200, *, payload=None, token=None, method=None, multipar
     assert obj["traceId"] and obj["success"] == (code < 300), (path, obj)
     if code >= 400:
         assert obj["code"], path
+        if error_text:
+            assert error_text in obj["message"], (path, obj["message"])
         return code, obj["code"]
     return obj["data"]
 
@@ -122,12 +124,17 @@ def cleanup():
         DELETE FROM t_order_case WHERE order_id IN ({orders});
         DELETE FROM t_message WHERE conversation_id IN ({conversations});
         DELETE FROM t_conversation WHERE item_id IN ({items});
+        DELETE FROM t_report WHERE reporter_id IN ({owned});
         DELETE FROM t_review WHERE order_id IN ({orders});
         DELETE FROM t_price_feedback WHERE order_id IN ({orders});
         DELETE FROM t_order_conflict WHERE item_id IN ({items});
         DELETE FROM t_order_log WHERE order_id IN ({orders});
         DELETE FROM t_order WHERE item_id IN ({items});
         DELETE FROM t_order_request WHERE buyer_id IN ({owned});
+        DELETE FROM t_price_candidate WHERE item_id IN ({items});
+        DELETE FROM t_price_change WHERE item_id IN ({items});
+        DELETE FROM t_profile_extra WHERE user_id IN ({owned});
+        DELETE FROM t_block_word WHERE name='{TAG}';
         DELETE FROM t_item_image WHERE item_id IN ({items});
         DELETE FROM t_item_photo WHERE owner_id IN ({owned});
         DELETE FROM t_price_quote WHERE user_id IN ({owned});
@@ -146,11 +153,11 @@ def run():
     global CATEGORY, CATEGORY_CHILD
     assert request("/health/ready")["status"] == "ready"
     campuses = ("马尾校区", "连江校区")
-    place_names = ("学生服务中心", "快递站", "食堂正门")
     places = request("/meet-places")
-    assert [(p["campus"], p["name"], p["address"]) for p in places] == [
-        (campus, name, f"{campus} · {name}") for campus in campuses for name in place_names
-    ]
+    assert all(p["campus"] in campuses and p["address"]==f"{p['campus']} · {p['name']}" for p in places)
+    for campus in campuses:
+        counts=[p["use_count"] for p in places if p["campus"]==campus]
+        assert counts==sorted(counts,reverse=True)
     preferred = request("/meet-places?" + urllib.parse.urlencode({"campus": "连江校区", "buyerCampus": "马尾校区"}))
     assert [p["campus"] for p in preferred[:3]] == ["连江校区"] * 3
     print("PASS meet-place choices and campus preference")
@@ -162,6 +169,16 @@ def run():
     seller = register("S", "qq.com", True)
     buyer = register("B", "163.com")
     second = register("C", "gmail.com")
+    request("/admin/manage/logs",403,token=buyer)
+    word = request("/admin/manage/words",token=admin,payload=dict(name=TAG))
+    assert any(r["name"]==TAG for r in request("/admin/manage/words",token=admin))
+    request("/admin/manage/words",token=admin,payload=dict(id=word,remove=True))
+    assert request("/admin/manage/logs?q=words",token=admin)[0]["before_val"]
+    request("/admin/manage/categories",400,token=admin,payload=dict(id=CATEGORY,remove=True))
+    assert "contact" not in request(f"/users/{buyer['userId']}/public")
+    print("PASS maintenance permissions, audit snapshots and public profile")
+    request("/users/me/avatar",token=second,multipart=[PHOTO])
+    request(f"/users/{second['userId']}/avatar",binary=True)
     request("/users/me/overview",401)
     profile = dict(nickname="  校园同学  ", campus="连江校区")
     request("/users/me/profile",401,method="PUT",payload=profile)
@@ -175,6 +192,20 @@ def run():
     assert not request("/users/me",token=second)["campus"]
     print("PASS profile editing, validation, ownership and protected fields")
     assert request("/admin/dashboard", 403, token=buyer) == (403, 60001)
+    for path in ("/admin/evaluation", "/admin/reports/export/users",
+                 "/admin/reports/export/orders", "/admin/reports/export/quality"):
+        request(path, 401)
+        request(path, 403, token=buyer)
+        report = request(path, token=admin)
+        if path.endswith("/users"):
+            assert any(row["id"] == buyer["userId"] for row in report)
+            assert all(set(row) <= {"id","role","auth_status","status","credit_score","deal_count","created_at"} for row in report)
+        elif path.endswith("/evaluation"):
+            assert report["categories"] and isinstance(report["deals"], list)
+            if report["model"] and report["model"].get("curve"):
+                curve = report["model"]["curve"]
+                assert 1 <= curve["best"] <= len(curve["loss"])
+    print("PASS evaluation and report access, user export fields")
     request("/admin/dashboard", 401)
     request("/admin/dashboard?days=8", 400, token=admin)
     request("/admin/items", 401)
@@ -196,6 +227,7 @@ def run():
     quote_fields = dict(categoryId=CATEGORY, conditionLevel=1)
     assert request("/price/estimate", 400, token=buyer, payload=quote_fields) == (400, 40003)
     quote = request("/price/estimate", token=seller, payload={**quote_fields, "originalPrice": 99})
+    assert quote["report"]["anchor"] == 99 and quote["report"]["months"] == 0
     assert 0 < quote["p10"] <= quote["p50"] <= quote["p90"] and quote["source"] in {"model", "similar", "baseline"}
     request(f"/price/quotes/{quote['quoteId']}", 404, token=buyer)
     def publish(title, **updates):
@@ -207,11 +239,16 @@ def run():
         return item
 
     item = publish(TAG, usedMonths=0, images=["/api/v1" + photo_path])
+    assert request(f"/items/{item}")["reference"]["p50"]>0
     assert any(i["id"] == item for i in request(f"/search/items?categoryId={CATEGORY}"))
     request(photo_path, binary=True)
     saved_path = f"/users/me/saved/{item}"
     assert request(saved_path,token=buyer,payload={}) is False
+    recommended = request("/users/me/recommendations", token=buyer)
+    assert recommended[0]["id"] == item and recommended[0]["affinity"] > 0
+    assert all(row["id"] != item for row in request("/users/me/recommendations", token=seller))
     assert request(saved_path+"?favorite=true",token=buyer,payload={})
+    assert all(row["id"] != item for row in request("/users/me/recommendations", token=buyer))
     assert request("/users/me/saved?favorites=false",token=buyer)[0]["item_id"]==item
     request("/users/me/visits",token=buyer,method="DELETE")
     assert not request("/users/me/saved?favorites=false",token=buyer)
@@ -224,7 +261,17 @@ def run():
     assert not request("/users/me/notices",token=seller)["unread"]
     print("PASS saved items, history clearance, quotes, notifications and isolation")
     conversation = request("/conversations", token=buyer, payload={"itemId": item})["id"]
-    request(f"/conversations/{conversation}/messages", token=buyer, payload={"content": "Is the item available?"})
+    if os.environ.get("CAMPUS_TEST_WS")=="1":
+        from websockets.sync.client import connect
+        with connect(BASE.replace("http://","ws://")+"/ws/chat") as ws:
+            ws.send(json.dumps({"token":buyer["accessToken"]}))
+            assert ws.recv(timeout=5)=="ready"
+            ws.send(json.dumps({"key":"test","id":conversation,"content":"Is the item available?"}))
+            frames=[ws.recv(timeout=5),ws.recv(timeout=5)]
+            assert "refresh" in frames and any(json.loads(m).get("ok") for m in frames if m!="refresh")
+            print("PASS WebSocket authentication, delivery and acknowledgement")
+    else:
+        request(f"/conversations/{conversation}/messages", token=buyer, payload={"content": "Is the item available?"})
     request(f"/conversations/{conversation}/messages", 403, token=second)
     assert len(request(f"/conversations/{conversation}/messages", token=seller)) == 1
     print("PASS estimate validation, quote ownership, listing moderation, category search, photos and messaging")
@@ -234,6 +281,7 @@ def run():
     def unread():
         return next(c["unread"] for c in request("/conversations",token=seller) if c["id"]==conversation)
     assert unread()==105
+    assert request("/users/me/notices",token=seller)["chatUnread"]==105
     assert request("/users/me/overview",token=seller)==dict(pending=0,meeting=0,selling=1,unread=105)
     latest=request(thread,token=seller,more=True)
     assert all(row["sent_epoch"] > 0 for row in latest)
@@ -242,6 +290,7 @@ def run():
     assert len(previous)==50 and unread()==5
     start=request(thread+"?before="+str(previous[0]["id"]),token=seller,more=False)
     assert len(start)==6 and unread()==0
+    assert request("/users/me/notices",token=seller)["chatUnread"]==0
     assert [m["content"] for m in (start+previous+latest)[1:]]==[f"Line {i}" for i in range(1,106)]
     assert request(thread+"?after="+str(start[-1]["id"]),token=seller,more=True)==previous
     assert request(thread+"?after="+str(previous[-1]["id"]),token=seller,more=False)==latest
@@ -252,6 +301,7 @@ def run():
     tomorrow = (datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8))) + datetime.timedelta(days=1))
     order_input = dict(itemId=item, meetPlace=MEETING, meetTime=tomorrow.strftime("%Y-%m-%dT%H:%M"), requestId=TAG)
     participants = [buyer, second]
+    threads={buyer["userId"]:conversation,second["userId"]:request("/conversations",token=second,payload={"itemId":item})["id"]}
     def buy(account):
         result = request("/orders", (200, 409), token=account, payload=order_input)
         return account, result
@@ -261,6 +311,22 @@ def run():
     winner, created = next((p, r) for p, r in purchases if isinstance(r, dict))
     outsider = next(p for p in participants if p != winner)
     order = created["orderId"]
+    chat_path=f"/conversations/orders/{order}"
+    request(chat_path,401,payload={})
+    request(chat_path,404,token=outsider,payload={})
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        opened=list(pool.map(lambda account:request(chat_path,token=account,payload={})["id"],[seller,winner]))
+    assert opened==[threads[winner["userId"]]]*2
+    def order_thread(user):
+        return next(c for c in request("/conversations",token=user) if c["item_id"]==item)
+    assert order_thread(winner)["order_status"]==10
+    def check_todo(user,expected):
+        rows=request(f"/orders/mine?todo=true&itemId={item}",token=user,total=int(expected))
+        assert bool(rows)==expected
+    check_todo(seller,True)
+    check_todo(winner,False)
+    check_todo(outsider,False)
+    assert all(order_thread(outsider)[key] is None for key in ("order_id","meet_place","meet_time"))
     order_search = "/orders/mine?status=10&role=seller&q="
     assert request(order_search+TAG,token=seller,total=1)[0]["id"]==order
     assert request(order_search+created["orderNo"],token=seller,total=1)[0]["id"]==order
@@ -275,11 +341,20 @@ def run():
     request(f"/orders/{order}", 403, token=outsider)
     request(f"/orders/{order}/confirm", 403, token=winner, payload={})
     assert request(f"/orders/{order}/confirm", token=seller, payload={})["status"] == 20
+    assert order_thread(winner)["meet_place"]==MEETING and order_thread(winner)["order_status"]==20
+    check_todo(winner,True)
+    check_todo(seller,False)
     assert request("/users/me/overview",token=seller)==dict(pending=0,meeting=1,selling=0,unread=0)
     request(f"/orders/{order}/cancel", token=seller, payload={})
+    assert order_thread(winner)["cancel_requested_by"]==seller["userId"]
+    check_todo(seller,False)
+    check_todo(winner,True)
     request(f"/orders/{order}/finish", 409, token=winner, payload={})
     request(f"/orders/{order}/cancel", token=winner, payload={"accept":False})
     assert request(f"/orders/{order}/finish", token=winner, payload={})["status"] == 30
+    assert request(chat_path,token=seller,payload={})["id"]==opened[0]
+    assert order_thread(winner)["order_status"]==30
+    print("PASS order contact, shared history, unread totals and private meeting details")
     assert request(f"/orders/{order}/finish", token=winner, payload={})["status"] == 30
     request(f"/orders/{order}/confirm", 409, token=seller, payload={})
     conflicts = request("/admin/order-conflicts?days=1", token=admin)
@@ -297,6 +372,16 @@ def run():
     request("/reviews", token=winner, payload={"orderId": order, "score": 5, "content": "Good transaction"})
     record_check("duplicate review returns HTTP 409 conflict", lambda: request("/reviews", 409, token=winner, payload={"orderId": order, "score": 5, "content": "Duplicate"}))
     assert request(f"/orders/{order}", token=winner)["review_state"] == "reviewed"
+    check_todo(winner,False)
+    check_todo(seller,True)
+    review=int(sql(f"SELECT id FROM t_review WHERE order_id={order} AND reviewer_id={winner['userId']}"))
+    before=request("/users/me",token=winner)["credit_score"]
+    request("/reports",token=seller,payload={"targetType":3,"targetId":review,"reasonType":4,"description":"test"})
+    report=request("/reports/mine",token=seller)[0]["id"]
+    request(f"/admin/reports/{report}/handle",token=admin,payload={"status":1})
+    assert request("/users/me",token=winner)["credit_score"]==before-15
+    print("PASS review reports penalize the author")
+    print("PASS role-aware order tasks and review completion")
     print("PASS concurrent purchase, replay, permissions, cancel rejection, fulfillment, anomalous feedback and review")
     def anomaly_stays_out_of_median():
         request("/price/estimate", 400, token=buyer, payload=quote_fields)
@@ -460,6 +545,11 @@ def run():
     draft = request("/items/draft", token=seller, payload={**fields, "images":["/api/v1"+photo_path]})["draftId"]
     request(f"/items/{draft}", token=seller, method="PUT", payload={**fields, "title":TAG+"edited"})
     assert sql(f"SELECT JSON_EXTRACT(feature_json,'$.has_photo') FROM t_price_quote WHERE item_id={draft}") == "true"
+    for price in (1001,1002,1003,1004):
+        request(f"/items/{draft}",token=seller,method="PUT",payload={**fields,"price":price})
+    assert len(request(f"/items/{draft}/changes",token=seller))>=4
+    request(f"/items/{draft}/changes",403,token=buyer)
+    request("/items/batch-offline",400,token=seller,payload=[draft])
     request(f"/items/{draft}", token=seller, method="DELETE")
     before = int(sql(f"SELECT COUNT(*) FROM t_item WHERE seller_id={seller['userId']} AND status<>7"))
     values = ",".join(f"({seller['userId']},{CATEGORY_CHILD},'{TAG}paging{n}',100,{n},2,1)" for n in range(1,22))
@@ -485,6 +575,22 @@ def run():
     assert not request("/items/mine",token=buyer,total=0)
     print("PASS preserved photos in price features, deleted listings excluded, pagination, sorting and invalid filters")
 
+    listing = {**fields,"title":"测试","description":"测试","price":25,"originalPrice":100,
+               "conditionLevel":3,"usedMonths":2,"brand":"11","campus":"连江校区","accessories":2}
+    for field,value,hint in [("title","  ","请填写商品标题"),("title","  测  ","2–80"),
+                             ("title","测"*81,"2–80"),("price",0,"标价"),("originalPrice",None,"原价"),
+                             ("conditionLevel",6,"成色"),("usedMonths",241,"使用月数"),
+                             ("accessories",3,"配件完整度"),("images",["invalid"],"第 1 张")]:
+        request("/items/publish",400,token=seller,payload={**listing,field:value},error_text=hint)
+    two=request("/items/publish",token=seller,payload=listing)["itemId"]
+    assert sql(f"SELECT title FROM t_item WHERE id={two}")=="测试"
+    maximum="书"*79+"📖"
+    saved=request("/items/draft",token=seller,payload={**listing,"title":" "+maximum+" "})["draftId"]
+    assert sql(f"SELECT CHAR_LENGTH(title) FROM t_item WHERE id={saved}")=="80"
+    request(f"/items/{saved}",400,method="PUT",token=seller,payload={**listing,"title":"书"},error_text="2–80")
+    request(f"/items/{saved}",method="PUT",token=seller,payload={**listing,"title":"  教材  "})
+    assert sql(f"SELECT title FROM t_item WHERE id={saved}")=="教材"
+    print("PASS listing title boundaries, trimming, draft editing and field-specific errors")
     for cancel in (False,True):
         test_item = publish(TAG+" arbitration")
         test_order=request("/orders",token=buyer,payload={**order_input,"itemId":test_item,"requestId":uuid.uuid4().hex})["orderId"]
@@ -492,14 +598,18 @@ def run():
         request(url+"/confirm",token=seller,payload={})
         request(url+"/appeal",403,token=second,payload={"reason":"test"})
         request(url+"/appeal",token=buyer,payload={"reason":"test"})
+        assert not request(f"/orders/mine?todo=true&itemId={test_item}",token=buyer,total=0)
         request(url+"/finish",409,token=buyer,payload={})
         request("/orders/cases",403,token=buyer)
         case=next(row for row in request("/orders/cases",token=admin) if row["order_id"]==test_order)
-        decision=dict(caseId=case["id"],cancel=cancel,remark="checked")
+        decision=dict(caseId=case["id"],cancel=cancel,remark="checked",responsibleId=buyer["userId"] if cancel else None)
         request(url+"/resolve",403,token=buyer,payload=decision)
         request(url+"/resolve",token=admin,payload=decision)
         request(url+"/resolve",409,token=admin,payload=decision)
         assert request(url,token=buyer)["status"]==(40 if cancel else 20)
+        if cancel:
+            assert sql(f"SELECT COUNT(*) FROM t_admin_log WHERE target_type='order' AND target_id={test_order} AND action='resolve'")=="1"
+            request(f"/conversations/orders/{test_order}",409,token=buyer,payload={})
         assert sql(f"SELECT status FROM t_item WHERE id={test_item}")==("1" if cancel else "2")
     print("PASS order arbitration, locking, resolution and repeat handling")
     tracking=publish(TAG+" watch",price=90,originalPrice=120)
@@ -527,6 +637,13 @@ def run():
     assert len(alerts(second))==2 and len(alerts(buyer))==1 and not alerts(admin)
     assert tracked()["status"]==3
     print("PASS favorite price snapshot, moderation, unsubscribe and sold notice deduplication")
+    bundle=[publish(TAG+" bundle "+str(i)) for i in range(2)]
+    assert all(i in [r["id"] for r in request("/admin/price-alerts",token=admin)] for i in bundle)
+    request("/items/batch-offline",400,token=buyer,payload=bundle)
+    assert len(request(f"/search/items?q={TAG}%20bundle&days=1"))==2
+    request("/items/batch-offline",token=seller,payload=bundle)
+    assert not request(f"/search/items?q={TAG}%20bundle&days=1")
+    print("PASS batch offline, price alerts, multi-term and time filters")
     change=dict(current=PASSWORD,replacement=uuid.uuid4().hex)
     request("/users/me/password",400,token=second,method="PUT",payload={**change,"current":"bad"})
     request("/users/me/password",token=second,method="PUT",payload=change)

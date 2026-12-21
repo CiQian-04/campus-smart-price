@@ -1,7 +1,7 @@
 <script setup>
 import {onMounted,onUnmounted,reactive,ref} from 'vue';
 import {ElMessage} from 'element-plus';
-import api,{clearSession,data,message,setSession} from './api';
+import api,{clearSession,data,hasSession,message,setSession} from './api';
 import Admin from './Admin.vue';
 
 const credentials=reactive({studentNo:'',password:''});
@@ -9,9 +9,13 @@ const me=ref(null),loading=ref(false),checking=ref(true);
 async function identify(){
   try {
     const user=await data(api.get('/users/me'));
-    if(user.role!==1){me.value=null;ElMessage.error('该账号没有管理员权限');return;}
+    if(user.role!==1){
+      await logout();
+      ElMessage.error('该账号没有管理员权限');
+      return;
+    }
     me.value=user;
-  } catch { me.value=null; }
+  } catch(error) { me.value=null;ElMessage.error(message(error)); }
   finally {checking.value=false;}
 }
 async function login(){
@@ -32,7 +36,7 @@ async function logout(){
 function expired(){me.value=null;checking.value=false;}
 onMounted(()=>{
   window.addEventListener('session-expired',expired);
-  if(localStorage.getItem('token')) void identify();
+  if(hasSession()) void identify();
   else checking.value=false;
 });
 onUnmounted(()=>window.removeEventListener('session-expired',expired));
@@ -50,8 +54,8 @@ onUnmounted(()=>window.removeEventListener('session-expired',expired));
         <p>请使用已授予管理员权限的校园账号登录。</p>
         <el-form label-position="top" @submit.prevent="login">
           <el-form-item label="学号"><el-input v-model="credentials.studentNo" autocomplete="username" /></el-form-item>
-          <el-form-item label="密码"><el-input v-model="credentials.password" type="password" show-password autocomplete="current-password" @keyup.enter="login" /></el-form-item>
-          <el-button class="admin-login-submit" type="primary" :loading="loading" @click="login">登录管理后台</el-button>
+          <el-form-item label="密码"><el-input v-model="credentials.password" type="password" show-password autocomplete="current-password" /></el-form-item>
+          <el-button class="admin-login-submit" type="primary" native-type="submit" :loading="loading" :disabled="!credentials.studentNo.trim()||!credentials.password">登录管理后台</el-button>
         </el-form>
         <a href="/">返回校园集市</a>
       </section>

@@ -130,6 +130,7 @@ public class OrderController {
     @Transactional(readOnly=true)
     public ResponseEntity<ApiResponse<?>> mine(@RequestHeader(value=AUTH,required=false) String auth,
                                                @RequestParam(defaultValue="all") String role,
+                                               @RequestParam(defaultValue="false") boolean todo,
                                                @RequestParam(defaultValue="") String q,
                                                @RequestParam(required=false) Long itemId,
                                                @RequestParam(required=false) Integer status,
@@ -148,6 +149,18 @@ public class OrderController {
             }
             default -> throw new ApiException("请选择全部、买入或卖出");
         };
+        if(todo) {
+            filter+="""
+                 AND (
+                   (o.status=10 AND o.seller_id=? AND o.created_at>NOW()-INTERVAL ? HOUR)
+                   OR (o.status=20 AND NOT EXISTS(SELECT 1 FROM t_order_case d WHERE d.active_order=o.id)
+                       AND ((o.cancel_requested_by IS NULL AND o.buyer_id=?) OR o.cancel_requested_by<>?))
+                   OR (o.status=30 AND NOW()<DATE_ADD(COALESCE(o.finished_at,o.updated_at),INTERVAL 7 DAY)
+                       AND NOT EXISTS(SELECT 1 FROM t_review r WHERE r.order_id=o.id AND r.reviewer_id=?))
+                 )
+                """;
+            args.addAll(List.of(uid,timeoutHours,uid,uid,uid));
+        }
         if(status!=null) {
             if(!Set.of(10,20,30,40,50).contains(status)) throw new ApiException("订单状态无效");
             filter+=" AND o.status=?";
@@ -288,7 +301,7 @@ public class OrderController {
     }
 
     record Appeal(String reason) {}
-    record Decision(long caseId,Boolean cancel,String remark) {}
+    record Decision(long caseId,Boolean cancel,String remark,Long responsibleId) {}
 
     @PostMapping("/{id}/appeal")
     @Transactional
@@ -343,6 +356,16 @@ public class OrderController {
             throw new ApiException(HttpStatus.CONFLICT,"该申请已处理或订单状态已变化");
         db.update("UPDATE t_order SET status=?,cancel_requested_by=NULL WHERE id=? AND status=20",to,id);
         if(input.cancel) itemStatus(attempt,2,1);
+        if(input.responsibleId!=null) {
+            if(!input.cancel || !Set.of(number(order,"buyer_id"),number(order,"seller_id")).contains(input.responsibleId))
+                throw new ApiException("违约方必须为取消交易的一方");
+            credit.change(input.responsibleId,-10,"交易违约","breach",input.caseId);
+        }
+        db.update("""
+            INSERT INTO t_admin_log(admin_id,action,target_type,target_id,before_val,after_val)
+            VALUES(?,'resolve','order',?,JSON_OBJECT('status',20,'caseId',?,'decision',NULL),
+              JSON_OBJECT('status',?,'decision',?,'responsibleId',?,'remark',?))
+            """,admin,id,input.caseId,to,input.cancel?"cancel":"resume",input.responsibleId,input.remark);
         log(attempt,20,to,admin,input.cancel?"case_cancel":"case_resume");
         return moved(id,to);
     }

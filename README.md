@@ -39,9 +39,11 @@ Set-ExecutionPolicy -Scope Process Bypass
      docker compose exec -T mysql mysql --default-character-set=utf8mb4 -uroot -proot_dev campus_trade
    Get-Content -Raw -Encoding utf8 infra/mysql/009_favorite_prices.sql |
      docker compose exec -T mysql mysql --default-character-set=utf8mb4 -uroot -proot_dev campus_trade
+   Get-Content -Raw -Encoding utf8 infra/mysql/010_spec.sql |
+     docker compose exec -T mysql mysql --default-character-set=utf8mb4 -uroot -proot_dev campus_trade
    ```
 
-   已有数据库请先备份，再按编号补齐缺少的脚本。008 创建仲裁、通知和收藏等表，009 为收藏增加价格记录。已执行 008 的数据库只需执行 009，然后启动新后端。旧收藏的收藏时价格留空，在售和预订商品的当前价格用于后续降价判断。
+   已有数据库请先备份，再按编号补齐缺少的脚本。008 创建仲裁、通知和收藏等表，009 为收藏增加价格记录。010 增加改价、异常标价、敏感词及个人资料表。已执行 009 的数据库只需补齐 010，然后启动新后端。详见[规格书验收清单](docs/SPEC-CHECKLIST.md)。旧收藏的收藏时价格留空，在售和预订商品的当前价格用于后续降价判断。
 
 3. 在 `pricing-service` 目录创建虚拟环境并启动定价服务。
 

@@ -16,7 +16,8 @@ public class ConversationController {
     private static final String AUTH="Authorization";
     private final JdbcTemplate db;
     private final Sessions sessions;
-    public ConversationController(JdbcTemplate db,Sessions sessions) { this.db=db; this.sessions=sessions; }
+    private final ChatSocket socket;
+    public ConversationController(JdbcTemplate db,Sessions sessions,ChatSocket socket) { this.socket=socket; this.db=db; this.sessions=sessions; }
     record Start(long itemId) {}
     record Message(String content) {}
 
@@ -30,23 +31,51 @@ public class ConversationController {
         if(items.isEmpty()) throw new ApiException(HttpStatus.NOT_FOUND,"商品不存在或不可见");
         long seller=items.get(0);
         if(buyer==seller) throw new ApiException("不能给自己发送消息");
+        return open(input.itemId,buyer,seller);
+    }
+
+    @PostMapping("/orders/{orderId}")
+    @Transactional
+    public ApiResponse<?> fromOrder(@RequestHeader(value=AUTH,required=false) String auth,@PathVariable long orderId) {
+        long uid=sessions.require(auth).id();
+        var orders=db.queryForList("""
+                SELECT item_id,buyer_id,seller_id,status FROM t_order
+                WHERE id=? AND (buyer_id=? OR seller_id=?) FOR SHARE
+                """,orderId,uid,uid);
+        if(orders.isEmpty()) throw new ApiException(HttpStatus.NOT_FOUND,"订单不存在或不可访问");
+        var order=orders.get(0);
+        int status=((Number)order.get("status")).intValue();
+        if(status!=10 && status!=20 && status!=30)
+            throw new ApiException(HttpStatus.CONFLICT,"订单已取消或关闭，请从消息页查看已有会话");
+        return open(((Number)order.get("item_id")).longValue(),((Number)order.get("buyer_id")).longValue(),
+                ((Number)order.get("seller_id")).longValue());
+    }
+
+    private ApiResponse<?> open(long itemId,long buyer,long seller) {
         db.update("""
                 INSERT INTO t_conversation(item_id,buyer_id,seller_id) VALUES(?,?,?)
                 ON DUPLICATE KEY UPDATE id=id
-                """,input.itemId,buyer,seller);
-        return ApiResponse.ok(db.queryForMap("SELECT * FROM t_conversation WHERE item_id=? AND buyer_id=?",input.itemId,buyer));
+                """,itemId,buyer,seller);
+        return ApiResponse.ok(db.queryForMap("SELECT * FROM t_conversation WHERE item_id=? AND buyer_id=?",itemId,buyer));
     }
     @GetMapping
     public ApiResponse<?> list(@RequestHeader(value=AUTH,required=false) String auth) {
         long uid=sessions.require(auth).id();
         return ApiResponse.ok(db.queryForList("""
                 SELECT c.*,i.title,i.price,i.campus,i.status AS item_status,u.nickname,
+                       o.id AS order_id,o.status AS order_status,o.cancel_requested_by,
+                       d.id AS case_id,o.meet_place,o.meet_time,
                        UNIX_TIMESTAMP(c.updated_at) AS updated_epoch,
                        (SELECT url FROM t_item_image WHERE item_id=i.id ORDER BY sort_no,id LIMIT 1) AS cover,
                        (SELECT content FROM t_message WHERE conversation_id=c.id ORDER BY id DESC LIMIT 1) last_msg,
                        (SELECT COUNT(*) FROM t_message WHERE conversation_id=c.id AND sender_id<>? AND is_read=0) unread
                 FROM t_conversation c JOIN t_item i ON i.id=c.item_id
                 JOIN t_user u ON u.id=IF(c.buyer_id=?,c.seller_id,c.buyer_id)
+                LEFT JOIN t_order o ON o.id=(
+                    SELECT t.id FROM t_order t WHERE t.item_id=c.item_id
+                      AND t.buyer_id=c.buyer_id AND t.seller_id=c.seller_id AND t.status IN (10,20,30)
+                    ORDER BY t.id DESC LIMIT 1)
+                LEFT JOIN t_order_case d ON d.active_order=o.id
                 WHERE c.buyer_id=? OR c.seller_id=? ORDER BY c.updated_at DESC,c.id DESC
                 """,uid,uid,uid,uid));
     }
@@ -82,11 +111,14 @@ public class ConversationController {
         participant(uid,id);
         if(input.content==null||input.content.isBlank()||input.content.length()>500)
             throw new ApiException("消息需为 1 至 500 字");
+        if(input.content!=null && db.queryForObject("SELECT EXISTS(SELECT 1 FROM t_block_word WHERE LOCATE(name,?)>0)",Integer.class,input.content)==1)
+            throw new ApiException("内容含敏感词，请修改");
         if(input.content.matches("(?is).*(https?://|www\\.|[0-9]{9,}|微信\\s*[：:]).*"))
             throw new ApiException("请移除外链或联系方式");
         // Serialize sends in a thread before allocating IDs so a forward cursor cannot skip a late commit.
         db.update("UPDATE t_conversation SET updated_at=NOW() WHERE id=?",id);
         db.update("INSERT INTO t_message(conversation_id,sender_id,content) VALUES(?,?,?)",id,uid,input.content.strip());
+        socket.notifyAfterCommit(db.queryForObject("SELECT IF(buyer_id=?,seller_id,buyer_id) FROM t_conversation WHERE id=?",Long.class,uid,id),uid);
         return ApiResponse.ok(Map.of("sent",true));
     }
     private void participant(long uid,long id) {

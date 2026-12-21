@@ -6,8 +6,9 @@ import api,{data,message} from './api';
 
 import PersonalTools from './PersonalTools.vue';
 const props=defineProps({me:Object,showReports:Boolean,openFavorites:Boolean});
-const emit=defineEmits(['refresh','go','item','changed','history']);
+const emit=defineEmits(['refresh','go','item','changed','history','report']);
 const overview=ref({}),logs=ref([]),reports=ref([]),busy=ref(false),error=ref('');
+const contact=ref(""),avatar=ref(),stamp=ref(0);
 const visible=ref(false),editing=ref(false),saving=ref(false),nickname=ref(''),campus=ref('');
 const section=ref(props.showReports?'report':'credit'),limit=ref(5),pendingOnly=ref(false);
 const records=computed(()=>section.value==='credit'?logs.value:
@@ -21,6 +22,7 @@ const clock=new Intl.DateTimeFormat('zh-CN',{timeZone:'Asia/Shanghai',year:'nume
 const date=epoch=>epoch?clock.format(epoch*1000):'—';
 const auth=computed(()=>['未认证','审核中','已认证','已驳回'][props.me.auth_status]);
 function edit(){
+  contact.value=props.me.contact||"";avatar.value=null;
   nickname.value=props.me.nickname;
   campus.value=campuses.includes(props.me.campus)?props.me.campus:'';
   editing.value=true;
@@ -29,7 +31,12 @@ async function save(){
   if(saving.value) return;
   saving.value=true;
   try{
-    await api.put('/users/me/profile',{nickname:nickname.value.trim(),campus:campus.value});
+    if(avatar.value?.size>2097152) throw new Error('头像不能超过 2 MB');
+    await api.put('/users/me/profile',{nickname:nickname.value.trim(),campus:campus.value,contact:contact.value});
+    if(avatar.value){
+      const body=new FormData();body.append('photo',avatar.value);
+      await api.post('/users/me/avatar',body);stamp.value++;
+    }
     editing.value=false;
     emit('refresh');
     ElMessage.success('个人资料已保存');
@@ -53,7 +60,8 @@ onMounted(load);
 <template>
 <div class="profile">
   <section class="identity">
-    <div class="avatar">{{[...me.nickname][0]}}</div>
+    <img v-if="me.has_avatar" class="avatar" style="object-fit:cover" :src="'/api/v1/users/'+me.id+'/avatar?v='+stamp" alt="我的头像"/>
+    <div v-else class="avatar">{{[...me.nickname][0]}}</div>
     <div class="identity-text">
       <div class="line"><h1>{{me.nickname}}</h1><span class="pill">{{auth}}</span></div>
       <div class="campus"><School/>{{me.campus||'未设置常用校区'}}</div>
@@ -72,7 +80,7 @@ onMounted(load);
           <dt>学号</dt><dd>{{visible?me.student_no:'****'+(me.student_no.length>4?me.student_no.slice(-4):'')}}</dd>
           <dt>邮箱</dt><dd>{{!me.email?'未设置':visible?me.email:'****@'+me.email.split('@').pop()}}</dd>
         </dl>
-        <PersonalTools :open-favorites="openFavorites" @history="emit('history')" :uid="me.id" @item="id=>emit('item',id)" @changed="emit('changed')"/>
+        <PersonalTools @report="id=>emit('report',id)" :open-favorites="openFavorites" @history="emit('history')" :uid="me.id" @item="id=>emit('item',id)" @changed="emit('changed')"/>
       </section>
       <section class="box">
         <div class="line"><h2>校园认证</h2><span class="state" :class="{warn:me.auth_status===3}">{{auth}}</span></div>
@@ -119,6 +127,8 @@ onMounted(load);
   </div>
   <el-dialog v-model="editing" title="编辑资料" width="min(420px,94vw)" :close-on-click-modal="false">
     <el-form label-position="top" @submit.prevent="save">
+      <el-form-item label="头像 · JPG / PNG，最多 2 MB"><input type="file" accept="image/png,image/jpeg" @change="avatar=$event.target.files[0]"></el-form-item>
+      <el-form-item label="联系方式（仅自己可见）"><el-input v-model="contact" maxlength="80"/></el-form-item>
       <el-form-item label="昵称"><el-input v-model="nickname" maxlength="12" show-word-limit placeholder="2–12 个字符"/></el-form-item>
       <el-form-item label="常用校区">
         <el-select v-model="campus" clearable placeholder="暂不设置"><el-option v-for="name in campuses" :key="name" :value="name" :label="name"/></el-select>

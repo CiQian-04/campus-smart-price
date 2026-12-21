@@ -18,9 +18,9 @@ public class MeetPlaceController {
                                @RequestParam(defaultValue="") String buyerCampus) {
         return ApiResponse.ok(db.queryForList("""
                 SELECT id,name,campus,use_count,CONCAT(campus,' · ',name) address FROM t_meet_place
-                WHERE campus IN ('马尾校区','连江校区') AND name IN ('学生服务中心','快递站','食堂正门')
+                WHERE campus IN ('马尾校区','连江校区')
                 ORDER BY (campus=?) DESC,(campus=?) DESC,FIELD(campus,'马尾校区','连江校区'),
-                         FIELD(name,'学生服务中心','快递站','食堂正门'),id
+                         use_count DESC,FIELD(name,'学生服务中心','快递站','食堂正门'),id
                 """,campus.strip(),buyerCampus.strip()));
     }
 }

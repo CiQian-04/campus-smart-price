@@ -37,14 +37,18 @@ public class ItemController {
 
     record Item(Long categoryId,String title,String description,String brand,BigDecimal originalPrice,BigDecimal price,
                 @JsonAlias("conditionLevel") Integer conditionLvl,Integer usedMonths,Integer accessories,Boolean inWarranty,
-                String campus,List<String> images,Long draftId,Long quoteId) {}
+                String campus,List<String> images,Long draftId,Long quoteId) {
+        Item {
+            if(title!=null) title=title.strip();
+        }
+    }
 
     @GetMapping({"/items","/search/items"})
     @Transactional(readOnly=true)
     public ResponseEntity<ApiResponse<?>> list(@RequestParam(defaultValue="") String q,@RequestParam(required=false) Long categoryId,
                                @RequestParam(required=false) BigDecimal minPrice,@RequestParam(required=false) BigDecimal maxPrice,
                                @RequestParam(required=false) Integer conditionLevel,@RequestParam(required=false) String campus,
-                               @RequestParam(defaultValue="latest") String sort,
+                               @RequestParam(defaultValue="latest") String sort,@RequestParam(required=false) Integer days,
                                @RequestParam(defaultValue="1") int page) {
         if((minPrice!=null && minPrice.signum()<0)||(maxPrice!=null && maxPrice.signum()<0))
             throw new ApiException("价格不能为负数");
@@ -60,9 +64,14 @@ public class ItemController {
         String prefix="";
         StringBuilder sql=new StringBuilder(" WHERE "+AVAILABLE);
         List<Object> args=new ArrayList<>();
-        if(!q.isBlank()) {
+        if(days!=null) {
+            if(!Set.of(1,7,30).contains(days)) throw new ApiException("发布时间范围无效");
+            sql.append(" AND i.published_at>=DATE_SUB(NOW(),INTERVAL ? DAY)");
+            args.add(days);
+        }
+        if(!q.isBlank()) for(String term:q.strip().split("[\\s　]+")) {
             sql.append(" AND (i.title LIKE ? ESCAPE '!' OR i.description LIKE ? ESCAPE '!')");
-            args.add(like(q)); args.add(like(q));
+            args.add(like(term)); args.add(like(term));
         }
         if(categoryId!=null) {
             prefix="""
@@ -88,6 +97,17 @@ public class ItemController {
         args.add(size);
         args.add((long)(page-1)*size);
         var rows=db.queryForList(prefix+SELECT+filter+" ORDER BY "+order+" LIMIT ? OFFSET ?",args.toArray());
+        if(size==12 && !rows.isEmpty()) {
+            var byId=new HashMap<Long,List<String>>();
+            for(var row:rows) {
+                List<String> photos=new ArrayList<>();
+                byId.put(((Number)row.get("id")).longValue(),photos);
+                row.put("images",photos);
+            }
+            db.query("SELECT item_id,url FROM t_item_image WHERE item_id IN ("+
+                String.join(",",Collections.nCopies(rows.size(),"?"))+") ORDER BY sort_no,id",
+                (org.springframework.jdbc.core.RowCallbackHandler)rs->byId.get(rs.getLong(1)).add(rs.getString(2)),byId.keySet().toArray());
+        }
         return ResponseEntity.ok().header("X-Total-Count",String.valueOf(total)).body(ApiResponse.ok(rows));
     }
 
@@ -154,6 +174,8 @@ public class ItemController {
     public ApiResponse<?> detail(@PathVariable long id) {
         var item=one(SELECT+" WHERE i.id=? AND "+AVAILABLE,id);
         item.put("images",images(id));
+        var ranges=db.queryForList("SELECT p10,p50,p90 FROM t_price_quote WHERE item_id=? ORDER BY created_at DESC,id DESC LIMIT 1",id);
+        if(!ranges.isEmpty()) item.put("reference",ranges.get(0));
         db.update("UPDATE t_item SET view_count=view_count+1,updated_at=updated_at WHERE id=? AND status=1",id);
         return ApiResponse.ok(item);
     }
@@ -212,6 +234,11 @@ public class ItemController {
                         id,complete.quoteId,account.id())!=1) throw new ApiException("该估价已绑定其他商品");
             }
             long quoteId=pricing.save(account.id(),id,estimate);
+            db.update("""
+                INSERT INTO t_price_candidate(quote_id,item_id,price)
+                SELECT q.id,i.id,i.price FROM t_price_quote q JOIN t_item i ON i.id=q.item_id
+                WHERE q.id=? AND (i.price<q.p10*0.5 OR i.price>q.p90*1.5)
+                """,quoteId);
             return ApiResponse.ok(Map.of("itemId",id,"status",5,"statusText","待审核","quote",pricing.response(estimate,quoteId,0)));
         });
     }
@@ -240,7 +267,30 @@ public class ItemController {
             update(id,item,state==1||state==6?5:state);
             replaceImages(id,uid,item.images);
             long quoteId=pricing.save(uid,id,estimate);
+            db.update("""
+                INSERT INTO t_price_candidate(quote_id,item_id,price)
+                SELECT q.id,i.id,i.price FROM t_price_quote q JOIN t_item i ON i.id=q.item_id
+                WHERE q.id=? AND (i.price<q.p10*0.5 OR i.price>q.p90*1.5)
+                """,quoteId);
             return ApiResponse.ok(pricing.response(estimate,quoteId,0));
+        });
+    }
+
+    @GetMapping("/items/{id}/changes")
+    public ApiResponse<?> changes(@RequestHeader(value=AUTH,required=false) String auth,@PathVariable long id) {
+        owned(sessions.require(auth).id(),id,false);
+        return ApiResponse.ok(db.queryForList("SELECT old_price,new_price,created_at FROM t_price_change WHERE item_id=? ORDER BY id DESC",id));
+    }
+
+    @PostMapping("/items/batch-offline")
+    public ApiResponse<?> batch(@RequestHeader(value=AUTH,required=false) String auth,@RequestBody List<Long> ids) {
+        long uid=sessions.require(auth).id();
+        if(ids.isEmpty()||ids.size()>12||ids.contains(null)) throw new ApiException("请选择 1 至 12 件商品");
+        return tx.execute(status->{
+            for(long id:new TreeSet<>(ids))
+                if(db.update("UPDATE t_item SET status=4 WHERE id=? AND seller_id=? AND status=1",id,uid)!=1)
+                    throw new ApiException("仅可下架本人在售商品，请刷新后重试");
+            return ApiResponse.ok(true);
         });
     }
 
@@ -291,18 +341,33 @@ public class ItemController {
         return db.queryForList("SELECT url FROM t_item_image WHERE item_id=? ORDER BY sort_no,id",String.class,id);
     }
     private void validate(Item item) {
-        if(item.categoryId==null||item.title==null||item.title.strip().length()<3||item.title.length()>80
-                ||item.price==null||item.price.compareTo(new BigDecimal(".01"))<0||item.price.compareTo(new BigDecimal("99999"))>0
-                ||item.originalPrice==null||item.originalPrice.compareTo(new BigDecimal(".01"))<0
-                ||item.originalPrice.compareTo(new BigDecimal("99999999.99"))>0
-                ||item.conditionLvl==null||item.conditionLvl<1||item.conditionLvl>5
-                ||(item.usedMonths!=null&&(item.usedMonths<0||item.usedMonths>240))
-                ||(item.accessories!=null&&(item.accessories<0||item.accessories>2))
-                ||(item.campus!=null&&item.campus.length()>32)||(item.brand!=null&&item.brand.length()>32)
-                ||(item.description!=null&&item.description.length()>5000)) throw new ApiException("请检查品类、标题、原价、标价、成色与使用时长");
-        if(item.images!=null && (item.images.size()>6||item.images.stream().anyMatch(s->s==null||s.length()>255||
-                !(s.startsWith("https://")||s.startsWith("http://")||(s.startsWith("/")&&!s.startsWith("//"))))))
-            throw new ApiException("最多6张图片，请填写有效图片地址");
+        if(item.title==null || item.title.isEmpty()) throw new ApiException("请填写商品标题");
+        int length=item.title.codePointCount(0,item.title.length());
+        if(length<2 || length>80) throw new ApiException("商品标题须为 2–80 个字符，首尾空白不计");
+        if(item.categoryId==null) throw new ApiException("请选择商品品类");
+        if(item.originalPrice==null) throw new ApiException("请填写商品原价");
+        if(item.originalPrice.compareTo(new BigDecimal("0.01"))<0 || item.originalPrice.compareTo(new BigDecimal("99999999.99"))>0)
+            throw new ApiException("原价须在 0.01–99,999,999.99 元之间");
+        if(item.price==null) throw new ApiException("请填写商品标价");
+        if(item.price.compareTo(new BigDecimal("0.01"))<0 || item.price.compareTo(new BigDecimal("99999"))>0)
+            throw new ApiException("标价须在 0.01–99,999 元之间");
+        if(item.conditionLvl==null || item.conditionLvl<1 || item.conditionLvl>5)
+            throw new ApiException("请选择有效的商品成色");
+        if(item.usedMonths!=null && (item.usedMonths<0 || item.usedMonths>240))
+            throw new ApiException("使用月数须在 0–240 个月之间");
+        if(item.accessories!=null && (item.accessories<0 || item.accessories>2))
+            throw new ApiException("请选择有效的配件完整度");
+        if(item.campus!=null && item.campus.length()>32) throw new ApiException("校区最多 32 个字符");
+        if(item.brand!=null && item.brand.length()>32) throw new ApiException("品牌最多 32 个字符");
+        if(item.description!=null && item.description.length()>5000) throw new ApiException("商品描述最多 5000 个字符");
+        if(item.images!=null) {
+            if(item.images.size()>6) throw new ApiException("商品照片与图片链接合计最多 6 张");
+            for(int i=0;i<item.images.size();i++) {
+                String url=item.images.get(i);
+                if(url==null || url.length()>255 || !url.matches("(https?://[^/\\s]+.*|/(?!/).+)"))
+                    throw new ApiException("第 "+(i+1)+" 张图片地址无效，最多 255 个字符");
+            }
+        }
     }
     private Map<String,Object> features(Item item,Long id) {
         var features=new LinkedHashMap<String,Object>();
@@ -316,7 +381,7 @@ public class ItemController {
         return features;
     }
     private long insert(long uid,Item item,int state) {
-        if(db.queryForObject("SELECT COUNT(*) FROM t_category WHERE id=?",Integer.class,item.categoryId)==0)
+        if(db.queryForList("SELECT id FROM t_category WHERE id=? FOR SHARE",item.categoryId).isEmpty())
             throw new ApiException("品类不存在");
         var key=new GeneratedKeyHolder();
         db.update(c->{
@@ -336,6 +401,9 @@ public class ItemController {
                 Objects.requireNonNullElse(item.usedMonths,0),item.campus,Objects.requireNonNullElse(item.accessories,2),Boolean.TRUE.equals(item.inWarranty),state};
     }
     private void update(long id,Item item,int state) {
+        if(db.queryForList("SELECT id FROM t_category WHERE id=? FOR SHARE",item.categoryId).isEmpty())
+            throw new ApiException("品类不存在");
+        db.update("INSERT INTO t_price_change(item_id,old_price,new_price) SELECT id,price,? FROM t_item WHERE id=? AND price<>?",item.price,id,item.price);
         var fields=Arrays.copyOf(fields(item,state),13);
         fields[12]=id;
         db.update("""

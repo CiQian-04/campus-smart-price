@@ -47,10 +47,12 @@ public class AdminController {
     public ApiResponse<?> ban(@RequestHeader(value=AUTH,required=false) String auth,@PathVariable long id,@RequestBody Ban input) {
         long admin=sessions.admin(auth).id();
         if(admin==id||input.banned==null) throw new ApiException("无法执行该封禁操作");
+        var old=db.queryForList("SELECT status FROM t_user WHERE id=? FOR UPDATE",Integer.class,id);
+        if(old.isEmpty()) throw new ApiException("用户不存在");
         int status=input.banned?1:0;
         if(db.update("UPDATE t_user SET session_epoch=session_epoch+IF(status<>?,1,0),status=? WHERE id=?",status,status,id)!=1)
             throw new ApiException(HttpStatus.NOT_FOUND,"用户不存在");
-        log(admin,status==1?"ban":"unban","user",id,status);
+        log(admin,status==1?"ban":"unban","user",id,old.get(0),status);
         return ApiResponse.ok(Map.of("status",status));
     }
 
@@ -96,7 +98,7 @@ public class AdminController {
         db.update("UPDATE t_report SET status=?,handler_id=?,handled_at=NOW(),handle_remark=? WHERE id=?",
                 input.status,admin,input.remark,id);
         db.update("INSERT INTO t_notice(user_id,target,content) SELECT reporter_id,'profile',CONCAT(?, ' #',id) FROM t_report WHERE id=?","举报已处理，请查看结果",id);
-        log(admin,"handle-report","report",id,input.status);
+        log(admin,"handle-report","report",id,0,input.status,input.remark);
         return ApiResponse.ok(true);
     }
 
@@ -104,7 +106,7 @@ public class AdminController {
         String sql=switch(type) {
             case 1->"SELECT seller_id FROM t_item WHERE id=? AND status<>7";
             case 2->"SELECT id FROM t_user WHERE id=?";
-            case 3->"SELECT reviewee_id FROM t_review WHERE id=?";
+            case 3->"SELECT reviewer_id FROM t_review WHERE id=? AND is_default=0";
             default->throw new ApiException("举报对象类型无效");
         };
         var targets=db.queryForList(sql,Long.class,id);
@@ -190,7 +192,7 @@ public class AdminController {
                   SET s.last_price=i.price WHERE s.item_id=? AND s.favorite=1
                   """,id);
           }
-          log(admin,"audit","item",id,status);
+          log(admin,"audit","item",id,5,status,input.reason);
         return ApiResponse.ok(Map.of("status",status));
     }
 
@@ -198,11 +200,13 @@ public class AdminController {
     public ApiResponse<?> alerts(@RequestHeader(value=AUTH,required=false) String auth) {
         sessions.admin(auth);
         return ApiResponse.ok(db.queryForList("""
-                SELECT * FROM (SELECT i.id,i.title,i.price,q.p10,q.p90,
+                SELECT * FROM (SELECT i.id,i.title,i.price,q.p10,q.p90,i.status,
+                (SELECT COUNT(*) FROM t_price_change c WHERE c.item_id=i.id AND c.created_at>=NOW()-INTERVAL 7 DAY) changes7,
+
                 CASE WHEN i.price<q.p10 THEN (q.p10-i.price)/NULLIF(q.p10,0)
                      WHEN i.price>q.p90 THEN (i.price-q.p90)/NULLIF(q.p90,0) ELSE 0 END deviation
                 FROM t_item i JOIN t_price_quote q ON q.id=(SELECT id FROM t_price_quote WHERE item_id=i.id ORDER BY created_at DESC,id DESC LIMIT 1)
-                WHERE i.status=1) alerts WHERE deviation>.5 ORDER BY deviation DESC
+                WHERE i.status IN (1,5)) alerts WHERE deviation>.5 OR changes7>3 ORDER BY deviation DESC
                 """));
     }
     @PostMapping("/admin/items/{id}/offline")
@@ -212,7 +216,7 @@ public class AdminController {
         if(db.update("UPDATE t_item SET status=4 WHERE id=? AND status=1",id)!=1)
             throw new ApiException("仅在售商品可下架");
         db.update("INSERT INTO t_notice(user_id,target,content) SELECT seller_id,'mine',CONCAT(?, ' #',id) FROM t_item WHERE id=?","商品已被管理员下架",id);
-        log(admin,"offline","item",id,4);
+        log(admin,"offline","item",id,1,4);
         return ApiResponse.ok(true);
     }
     @GetMapping("/admin/model-versions")
@@ -221,8 +225,8 @@ public class AdminController {
         return ApiResponse.ok(db.queryForList("SELECT * FROM t_model_version ORDER BY first_seen DESC"));
     }
 
-    private void log(long admin,String action,String target,long id,int status) {
-        db.update("INSERT INTO t_admin_log(admin_id,action,target_type,target_id,after_val) VALUES(?,?,?,?,JSON_OBJECT('status',?))",
-                admin,action,target,id,status);
+    private void log(long admin,String action,String target,long id,int before,int status,String... note) {
+        db.update("INSERT INTO t_admin_log(admin_id,action,target_type,target_id,before_val,after_val) VALUES(?,?,?,?,JSON_OBJECT('status',?),JSON_OBJECT('status',?,'remark',?))",
+                admin,action,target,id,before,status,note.length==0?null:note[0]);
     }
 }

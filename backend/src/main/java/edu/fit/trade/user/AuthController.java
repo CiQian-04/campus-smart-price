@@ -28,14 +28,27 @@ public class AuthController {
     private final JdbcTemplate db;
     private final PasswordEncoder encoder;
     private final Sessions sessions;
+    private final EmailVerification codes;
 
-    public AuthController(JdbcTemplate db, PasswordEncoder encoder, Sessions sessions) {
+    public AuthController(JdbcTemplate db, PasswordEncoder encoder, Sessions sessions,EmailVerification codes) {
+        this.codes=codes;
         this.db = db;
         this.encoder = encoder;
         this.sessions = sessions;
     }
 
-    record Register(String studentNo,String password,String nickname,@JsonAlias("campusEmail") String email) {}
+    record Register(String studentNo,String password,String nickname,@JsonAlias("campusEmail") String email,String emailCode) {}
+    @GetMapping("/auth/email-policy")
+    public ApiResponse<?> policy(){return ApiResponse.ok(Map.of("required",codes.enabled(),"domain",codes.domain()));}
+
+    record MailRequest(String email) {}
+    @PostMapping("/auth/email-code")
+    public ApiResponse<?> sendCode(@RequestBody MailRequest input,HttpServletRequest request) {
+        String email=Objects.toString(input.email,"").strip();
+        if(email.length()>64||!EMAIL.matcher(email).matches()) throw new ApiException("邮箱格式无效");
+        codes.send(email,request.getRemoteAddr());
+        return ApiResponse.ok(true);
+    }
     record Login(String studentNo,String password) {}
     record Refresh(String refreshToken) {}
     record Audit(Integer status,String reason) {}
@@ -71,6 +84,7 @@ public class AuthController {
         if (email.length() > 64 || !EMAIL.matcher(email).matches()) {
             throw new ApiException("请输入有效邮箱，例如 name@qq.com、name@163.com 或 name@gmail.com，最多 64 个字符");
         }
+        codes.verify(email,r.emailCode);
         String hash = encoder.encode(r.password);
         var key = new GeneratedKeyHolder();
         try {
@@ -121,8 +135,35 @@ public class AuthController {
         return nickname;
     }
 
-    record Profile(String nickname, String campus) {}
+    record Profile(String nickname, String campus,String contact) {}
 
+    @GetMapping("/users/{id}/public")
+    public ApiResponse<?> publicProfile(@PathVariable long id) {
+        var rows=db.queryForList("""
+            SELECT u.id,u.nickname,u.credit_score,u.deal_count,u.auth_status=2 verified,p.avatar IS NOT NULL has_avatar
+            FROM t_user u LEFT JOIN t_profile_extra p ON p.user_id=u.id WHERE u.id=? AND u.status=0
+            """,id);
+        if(rows.isEmpty()) throw new ApiException(HttpStatus.NOT_FOUND,"用户不存在");
+        return ApiResponse.ok(rows.get(0));
+    }
+
+    @GetMapping("/users/{id}/avatar")
+    public ResponseEntity<byte[]> avatar(@PathVariable long id) {
+        var images=db.queryForList("SELECT avatar FROM t_profile_extra JOIN t_user ON id=user_id WHERE id=? AND status=0 AND avatar IS NOT NULL",byte[].class,id);
+        if(images.isEmpty()) throw new ApiException(HttpStatus.NOT_FOUND,"暂无头像");
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).contentType(MediaType.IMAGE_JPEG).body(images.get(0));
+    }
+
+    @PostMapping("/users/me/avatar")
+    public ApiResponse<?> uploadAvatar(@RequestHeader("Authorization") String auth,@RequestPart MultipartFile photo) {
+        long uid=sessions.require(auth).id();
+        if(photo.getSize()>2097152) throw new ApiException("头像不能超过 2 MB");
+        db.update("INSERT INTO t_profile_extra(user_id,avatar) VALUES(?,?) ON DUPLICATE KEY UPDATE avatar=VALUES(avatar)",uid,PhotoUpload.jpeg(photo));
+        return ApiResponse.ok(true);
+    }
+
+
+    @Transactional
     @PutMapping("/users/me/profile")
     public ApiResponse<?> updateProfile(@RequestHeader(value="Authorization",required=false) String auth,
                                         @RequestBody Profile profile) {
@@ -131,6 +172,13 @@ public class AuthController {
         String campus=Objects.toString(profile.campus,"").strip();
         if (!Set.of("","马尾校区","连江校区").contains(campus))
             throw new ApiException("请选择马尾校区或连江校区");
+        if(db.queryForObject("SELECT COUNT(*) FROM t_user WHERE nickname=? AND id<>?",Integer.class,nickname,uid)>0
+            && !nickname.equals(db.queryForObject("SELECT nickname FROM t_user WHERE id=?",String.class,uid)))
+            throw new ApiException("该昵称已被使用");
+        if(profile.contact!=null) {
+            if(profile.contact.length()>80) throw new ApiException("联系方式最多 80 字");
+            db.update("INSERT INTO t_profile_extra(user_id,contact) VALUES(?,?) ON DUPLICATE KEY UPDATE contact=VALUES(contact)",uid,profile.contact.strip());
+        }
         db.update("UPDATE t_user SET nickname=?,campus=? WHERE id=?",nickname,campus.isEmpty()?null:campus,uid);
         return ApiResponse.ok(true);
     }
@@ -151,7 +199,9 @@ public class AuthController {
     @GetMapping({"/auth/me","/users/me"})
     public ApiResponse<?> me(@RequestHeader(value="Authorization",required=false) String auth) {
         return ApiResponse.ok(db.queryForMap("""
-                SELECT id,student_no,nickname,campus_email AS email,campus_email,auth_status,credit_score,deal_count,role,campus,
+                SELECT (SELECT contact FROM t_profile_extra WHERE user_id=u.id) contact,
+                EXISTS(SELECT 1 FROM t_profile_extra WHERE user_id=u.id AND avatar IS NOT NULL) has_avatar,
+                id,student_no,nickname,campus_email AS email,campus_email,auth_status,credit_score,deal_count,role,campus,
                 (SELECT reject_reason FROM t_user_auth a WHERE a.user_id=u.id ORDER BY a.id DESC LIMIT 1) reject_reason
                 FROM t_user u WHERE id=?
                 """,sessions.require(auth).id()));
@@ -233,7 +283,7 @@ public class AuthController {
         db.update("UPDATE t_user SET auth_status=? WHERE id=?",audit.status==1?2:3,uid);
         db.update("INSERT INTO t_notice(user_id,target,content) VALUES(?,'profile',?)",uid,
                 audit.status==1?"校园认证已通过，可以发布商品":"校园认证未通过，请查看审核意见");
-        db.update("INSERT INTO t_admin_log(admin_id,action,target_type,target_id,after_val) VALUES(?,'verify','user',?,JSON_OBJECT('auth_status',?))",
+        db.update("INSERT INTO t_admin_log(admin_id,action,target_type,target_id,before_val,after_val) VALUES(?,'verify','user',?,JSON_OBJECT('auth_status',1),JSON_OBJECT('auth_status',?))",
                 admin,uid,audit.status==1?2:3);
         return ApiResponse.ok(true);
     }

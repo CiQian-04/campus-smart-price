@@ -8,13 +8,15 @@
 | 校园认证 | `POST /users/auth-apply`、`GET /admin/verifications`、`POST /admin/verifications/{id}` | 申请使用 multipart，照片仅管理员能从 `GET /admin/verifications/{id}/photo` 查看 |
 | 品类与检索 | `GET /categories/tree`、`GET /search/items` | 按父品类检索包括子品类。可传 `q`、`categoryId`、`conditionLevel`、`campus`、`minPrice`、`maxPrice`。排序 `sort` 支持 `latest`（默认）、`priceAsc`、`priceDesc`。从 `page=1` 开始，每页 20 件，筛选后总数见 `X-Total-Count` |
 | 我的商品 | `GET /items/mine?page=1` | 只显示本人未删除的商品。可传 `q` 按标题查找、`status` 按状态（0–6）筛选。关键词最多 80 字，每页 12 件，筛选后总数见 `X-Total-Count` |
-| 发布 | `POST /items/publish`、`POST /admin/items/{id}/audit` | 发布需校园认证，商品通过审核后可下单。图片先提交到 `POST /item-photos`，再把返回的地址纳入商品图片 |
+| 发布 | `POST /items/publish`、`POST /admin/items/{id}/audit` | 发布需校园认证，商品通过审核后可下单。发布、保存草稿和编辑均要求标题去掉首尾空白后为 2–80 个字符。原价为 0.01–99,999,999.99 元，标价为 0.01–99,999 元。图片先提交到 `POST /item-photos`，与外部链接合计最多 6 张 |
 | 管理端数据看板 | `GET /admin/dashboard?days=7` | 仅限管理员。可选 7、14、30 天，默认 7 天。返回本期和上期汇总、每日趋势、成交品类、估价来源、平台概况及待办 |
 | 后台商品管理 | `GET /admin/items` | 仅限管理员。默认返回在售和已售，可传 `status=1` 或 `3`、`categoryId`、`page`、`size`。按父分类查询包含子分类，总数见 `X-Total-Count` |
 | 估价 | `POST /price/estimate` | 必填 `categoryId`、`conditionLevel`，无历史成交统计时还要提供 `originalPrice`。可传 `usedMonths`、`accessories`、`inWarranty`、`brand`、`title`、`description`、`campus`、`hasPhoto`。返回 `quoteId`、`p10`、`p50`、`p90`、`source`、`featureVersion`、`modelVersion`、`factors`、`pricingContext`、`similarItems` |
 | 个人资料 | `GET /users/me`、`PUT /users/me/profile` | 仅更新当前账号的 `nickname` 和 `campus`。昵称去掉首尾空白后为 2–12 个字符，常用校区为马尾校区或连江校区，空值取消设置。已有商品不随之更改 |
 | 交易概览 | `GET /users/me/overview` | 返回本人在售商品数 `selling`、作为买家或卖家的待确认订单数 `pending` 和待面交订单数 `meeting`、收到的未读消息数 `unread`。查询不会将消息标为已读 |
 | 会话 | `POST /conversations`、`GET /conversations` | 提交 `itemId` 创建或复用买家与该商品的会话。列表按最近活动倒序返回，含对方昵称、商品信息、最后一条消息和未读数 |
+| 订单会话 | `POST /conversations/orders/{orderId}` | 待确认、待面交或已完成订单的任一方可打开原商品会话。无权访问返回 404，已取消或关闭返回 409。会话列表仅关联同商品、同买卖双方的最新订单，返回订单状态、面交时间地点及取消和仲裁信息。个人通知 `GET /users/me/notices` 的 `chatUnread` 返回未读消息总数 |
+| 订单待办 | `GET /orders/mine?todo=true` | 默认关闭，可叠加角色、状态和搜索条件。包含卖家待确认的有效订单、买家待收货的订单、对方提出且待本人回应的取消申请和完成后 7 天内本人尚未评价的订单。仲裁中的待面交订单不计入 |
 | 聊天记录 | `GET /conversations/{id}/messages` | 默认取最近 50 条。传 `before` 取指定消息 ID 之前的记录，传 `after` 取之后的记录。两个方向互斥，均不含游标本身。结果按 ID 升序，`sent_epoch` 单位为秒，响应头 `X-Has-More` 表示该方向是否还有记录。仅将本页收到的消息标为已读 |
 | 发送消息 | `POST /conversations/{id}/messages` | 提交 `content`，限 1 至 500 字，禁止外链和联系方式。仅会话双方可收发消息，越权返回 403 |
 | 面交 | `GET /meet-places?campus=&buyerCampus=` | 返回马尾校区和连江校区各三个推荐地点，优先展示商品所在校区，其次是买家校区。推荐项的 `address` 含校区和地点 |
@@ -93,3 +95,22 @@
 | 413 / 415 | 10005 | 上传太大或请求格式不支持 |
 | 429 | 10004 | 登录或估价限流 |
 | 500 / 502 / 503 | 10006 | 内部服务异常、协议错误、依赖未就绪 |
+
+## 规格书补充接口
+
+除 WebSocket 外均以 `/api/v1` 为前缀。管理接口使用管理员令牌。
+
+| 方法及路径 | 行为 |
+| --- | --- |
+| GET /auth/email-policy | 查询 required 和 domain |
+| POST /auth/email-code | 提交 email，开启邮箱验证时在注册 account 中携带 emailCode |
+| POST /users/me/avatar | multipart 字段 photo，最大 2 MiB，限 JPEG、PNG |
+| GET /users/{id}/public、GET /users/{id}/avatar | 公开资料及头像，不返回联系方式 |
+| PUT /users/me/profile | 原有资料中可选 contact，最长 80 字 |
+| GET /search/items | days 支持 1、7、30，q 支持空格分隔多词 |
+| GET /items/{id}/changes | 仅商品所有者可读取改价历史 |
+| POST /items/batch-offline | 正文为 1 至 12 个商品编号的 JSON 数组，事务内全部成功或全部回滚 |
+| GET /admin/manage/{kind} | categories、places、words、logs、orders，后两类支持 q 与 page，每页 30 条 |
+| POST /admin/manage/{kind} | 前三类可写，name 必填，按类型提交 parent、sort 或 campus。附 id 更新，附 id 和 remove=true 删除 |
+| POST /orders/{id}/resolve | 取消时可传 responsibleId 判定买方或卖方违约，扣 10 分 |
+| WS /ws/chat | 首帧含 token，收到 ready 后发送含 key、id、content 的 JSON，id 为会话编号。收到 refresh 后按原 HTTP 游标拉取消息。key 仅关联回执，不用于去重 |

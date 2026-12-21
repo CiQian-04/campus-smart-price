@@ -82,6 +82,29 @@ public class PricingService {
         }
     }
 
+    @Scheduled(fixedDelay=60000)
+    public void syncVersions(){
+        try {
+            var rows=http.get().uri(url+"/versions").retrieve()
+                .body(new ParameterizedTypeReference<List<Map<String,Object>>>(){});
+            if(rows==null) return;
+            for(var row:rows) db.update("""
+                INSERT INTO t_model_version(version,sample_size,metrics) VALUES(?,?,?)
+                ON DUPLICATE KEY UPDATE metrics=IF(JSON_CONTAINS_PATH(metrics,'one','$.trained_at'),metrics,JSON_MERGE_PATCH(metrics,VALUES(metrics)))
+                """,row.get("version"),row.get("sample_size"),encode(row));
+        } catch(RestClientException e){LOG.debug("模型版本列表暂不可用");}
+    }
+
+    public Map<String,Object> evaluation() {
+        try {
+            return http.get().uri(url+"/evaluation").retrieve()
+                    .body(new ParameterizedTypeReference<Map<String,Object>>(){});
+        } catch (RestClientException e) {
+            LOG.warn("event=evaluation_unavailable");
+            return Map.of("available", false);
+        }
+    }
+
     public Quote estimate(Map<String,Object> raw) {
         long start=System.nanoTime();
         long category=integer(raw,"category_id","categoryId",null,1,Integer.MAX_VALUE);
@@ -91,11 +114,17 @@ public class PricingService {
         Object warranty=read(raw,"in_warranty","inWarranty",false);
         if (!(warranty instanceof Boolean)) throw invalid("inWarranty 必须是布尔值");
         Double original=price(read(raw,"original_price","originalPrice",null));
-        if (db.queryForObject("SELECT COUNT(*) FROM t_category WHERE id=?",Integer.class,category)==0)
+        var parents=db.queryForList("SELECT parent_id FROM t_category WHERE id=?",Long.class,category);
+        if (parents.isEmpty())
             throw new ApiException(HttpStatus.NOT_FOUND,40003,"估价品类不存在");
         String generation=pricingGeneration;
         boolean demo=generation.endsWith(":demo");
         Map<String,Object> facts=new LinkedHashMap<>(market(category,demo));
+        long parent=parents.get(0);
+        if(parent>0) {
+            if(!facts.containsKey("category_median")) facts.putAll(market(parent,demo));
+            facts.put("parent_category_id",parent);
+        }
         facts.put("cat_onsale_cnt",db.queryForObject("""
                 SELECT COUNT(*) FROM t_item i JOIN t_user u ON u.id=i.seller_id
                 WHERE i.category_id=? AND i.status=1 AND u.status=0 AND %s
@@ -188,6 +217,11 @@ public class PricingService {
         var enriched=new LinkedHashMap<>(result);
         enriched.put("categoryDeals30d",facts.get("cat_deal_cnt_30d"));
         enriched.put("demoMarket",demo);
+        double rate=DECAY.getOrDefault(category,.55);
+        enriched.put("report",Map.of("anchor",anchor,"hasOriginal",original!=null,
+                "annualDecay",rate,"months",months,"referenceMonths",referenceMonths,
+                "conditionFactor",CONDITION[condition],"seasonFactor",baseline(1,1,condition,month)/CONDITION[condition],
+                "baseline",round(baseline(anchor,Math.exp(-rate*(months-referenceMonths)/12),condition,month))));
         return new Quote(snapshot,enriched);
     }
 
@@ -372,7 +406,7 @@ public class PricingService {
     private String text(Map<String,Object> values,String key,int max) {
         Object value=values.get(key);
         if(value==null) return "";
-        if(value instanceof String text&&text.length()<=max) return text;
+        if(value instanceof String text && ("title".equals(key)?text.codePointCount(0,text.length()):text.length())<=max) return text;
         throw invalid(key+" 必须为不超过 "+max+" 个字符的文本");
     }
 }
